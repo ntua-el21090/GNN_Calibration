@@ -1,0 +1,347 @@
+import random
+import numpy as np
+from typing import Tuple, Dict
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch_geometric.datasets import TUDataset
+from torch_geometric.loader import DataLoader
+from torch_geometric.nn import GCNConv, SAGEConv, GINConv, global_m
+
+
+# 1. Configuration
+
+CONFIG = {
+"dataset_name": "MUTAG",  # can change to "PROTEINS" etc..
+"model_name": "gcn",      # choose between gcn, graphsage,gin
+"hidden_layers": 64,
+"num_layers": 3,
+"dropout": 0.5,
+"batch_size": 64,
+"lr": 1e-3,
+"weight_decay": 5e-4,
+"max_epochs": 300,
+"early_stopping_patience": 30,
+"device": "cuda" if torch.cuda.is_available() else "cpu",
+"seed": 42
+}
+
+# 2. Seeding
+
+def set_seed(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+# 3. Dataset load & split
+
+def load_tu_dataset(name, root: str = "./data") -> TUDataset:
+    dataset = TUDataset(root=root, name=name)
+    return dataset
+
+def split_dataset(dataset, train_ratio=0.6, val_ratio=0.2, seed=42):
+    num_graphs = len(dataset)
+    indices = list(range(num_graphs))
+    rng = np.random.default_rng(seed)
+    rng.shuffle(indices)
+
+    train_end = int(train_ratio * num_graphs)
+    val_end = int((train_ratio + val_ratio)* num_graphs)
+
+    train_idx = indices[:train_end]
+    val_idx = indices[train_end:val_end]
+    test_idx = indices[val_end:]
+
+    train_dataset = dataset[train_idx]
+    val_dataset = dataset[val_idx]
+    test_dataset = dataset[test_idx]
+
+    return train_dataset, val_dataset, test_dataset
+
+# 4. GNN Models
+
+class GCN(torch.nn.Module):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers=2, dropout=0.5):
+        super().__init__()
+        self.convs = nn.ModuleList()
+        self.convs.append(GCNConv(in_channels, hidden_channels))
+        for _ in range(num_layers - 2):
+            self.convs.append(GCNConv(hidden_channels, hidden_channels))
+        if num_layers > 1:
+            self.convs.append(GCNConv(hidden_channels, hidden_channels))
+
+        self.lin = nn.Linear(hidden_channels, out_channels)
+        self.dropout = dropout
+
+    def forward(self, x, edge_index, batch):
+        # GNN layers
+        for conv in self.convs:
+            x = conv(x, edge_index)
+            x = F.relu(x)
+            x = F.dropout(x, p=self.dropout, training=self.training)
+
+        # Global pooling (graph-level embedding)
+        x = global_mean_pool(x, batch)
+
+        # Final classification layer
+        x = self.lin(x)
+        return x
+
+
+class GraphSAGE(torch.nn.Module):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers=2, dropout=0.5):
+        super().__init__()
+        self.convs = nn.ModuleList()
+        self.convs.append(SAGEConv(in_channels, hidden_channels))
+        for _ in range(num_layers - 2):
+            self.convs.append(SAGEConv(hidden_channels, hidden_channels))
+        if num_layers > 1:
+            self.convs.append(SAGEConv(hidden_channels, hidden_channels))
+
+        self.lin = nn.Linear(hidden_channels, out_channels)
+        self.dropout = dropout
+
+    def forward(self, x, edge_index, batch):
+        for conv in self.convs:
+            x = conv(x, edge_index)
+            x = F.relu(x)
+            x = F.dropout(x, p=self.dropout, training=self.training)
+
+        x = global_mean_pool(x, batch)
+        x = self.lin(x)
+        return x
+
+
+class GIN(torch.nn.Module):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers=2, dropout=0.5):
+        super().__init__()
+        self.dropout = dropout
+        self.convs = nn.ModuleList()
+
+        # First layer
+        nn1 = nn.Sequential(
+            nn.Linear(in_channels, hidden_channels),
+            nn.ReLU(),
+            nn.Linear(hidden_channels, hidden_channels),
+        )
+        self.convs.append(GINConv(nn1))
+
+        # Middle layers
+        for _ in range(num_layers - 2):
+            nn_k = nn.Sequential(
+                nn.Linear(hidden_channels, hidden_channels),
+                nn.ReLU(),
+                nn.Linear(hidden_channels, hidden_channels),
+            )
+            self.convs.append(GINConv(nn_k))
+
+        # Optional last GIN layer
+        if num_layers > 1:
+            nn_last = nn.Sequential(
+                nn.Linear(hidden_channels, hidden_channels),
+                nn.ReLU(),
+                nn.Linear(hidden_channels, hidden_channels),
+            )
+            self.convs.append(GINConv(nn_last))
+
+        self.lin = nn.Linear(hidden_channels, out_channels)
+
+    def forward(self, x, edge_index, batch):
+        for conv in self.convs:
+            x = conv(x, edge_index)
+            x = F.relu(x)
+            x = F.dropout(x, p=self.dropout, training=self.training)
+
+        x = global_mean_pool(x, batch)
+        x = self.lin(x)
+        return x
+    
+
+def build_model(model_name, 
+                in_channels,
+                num_classes,
+                num_layers,
+                dropout) -> nn.Module:
+    model_name = model_name.lower()
+    if model_name == "gcn":
+        return GCN(in_channels,hidden_channels, num_classes, num_layers, dropout)
+    elif model_name == "graphsage":
+        return GraphSAGE(in_channels, hidden_channels, num_classes, num_layers, dropout)
+    elif model_name == "gin":
+        return GIN(in_channels, hidden_channels, num_classes, num_layers, dropout)
+    else: 
+        raise ValueError(f"Unknown model name: {model_name}")
+    
+
+# 5. Training and Evaluation
+
+def train_one_epoch(model, loader, optimizer, device):
+    model.train()
+    total_loss = 0.0
+
+    for batch in loader:
+        batch = batch.to(device)
+        optimizer.zero_grad()
+        out = model(batch.x, batch.edge_index, batch.batch) #logits per graph
+        loss = F.cross_entropy(out, batch.y)
+        loss.backward()
+        optimizer.step()
+        total_loss += float(loss) * batch.num_graphs
+
+    return total_loss/len(loader.dataset)
+
+@torch.no_grad()
+def evaluate(model, loader, device) -> Tuple[float, float]:
+    """
+    Returns: (average_loss, accuracy)
+    """  
+
+    model.eval()
+    total_loss = 0.0
+    correct = 0 
+
+    for batch in loader:
+        batch = batch.to(device)
+        out = model(batch.x, batch.edge_index, batch.batch) # [num_graphs, num_classes]
+        loss = F.cross_entropy(out, batch.y)
+        total_loss += float(loss) * batch.num_graphs 
+
+        preds = out.argmax(dim=1)
+        correct += int((preds == batch.y).sum())
+
+    avg_loss = total_loss / len(loader.dataset)
+    accuracy = correct / len(loader.dataset)
+    return avg_loss, accuracy
+
+@torch.no_grad()
+def collect_logits_and_probs(model, loader, device) -> Dict[str, np.ndarray]:
+    """
+    Collects logits, probabilities, predictions, labels per graph.
+    Returns a dict with numpy arrays.
+    """
+    model.eval()
+    all_logits = []
+    all_probs = []
+    all_preds = []
+    all_labels = []
+
+    for batch in loader:
+        batch = batch.to(device)
+        out = model(batch.x, batch.edge_index, batch.batch) # logits
+        probs = F.softmax(out, dim=1)
+        
+        all_logits.append(out.cpu().numpy())
+        all_probs.append(probs.cpu().numpy())
+        all_preds.append(out.argmax(dim=1).cpu().numpy())
+        all_labels.append(batch.y.cpu().numpy())
+
+    logits = np.concatenate(all_logits, axis=0)
+    probs = np.concatenate(all_probs, axis=0)
+    preds = np.concatenate(all_preds, axis=0)
+    labels = np.concatenate(all_labels, axis=0)
+
+    return {
+        "logits": logits, 
+        "probs": probs, 
+        "preds": preds, 
+        "labels": labels
+    }
+
+
+# 6. Main training pipeline
+
+def main(config):
+    set_seed(config["seed"])
+
+
+    device = torch.device(config["device"])
+    # load dataset
+    dataset = load_tu_dataset(config["dataset_name"])
+    print(f"Loaded dataset {config["dataset_name"]} with {len(dataset)} graphs.")
+
+    num_classes = dataset.num_classes
+    in_channels = dataset.num_node_features
+
+    # split dataset
+    train_dataset, val_dataset, test_dataset = split_dataset(dataset,
+                                                             train_ratio=0.6,
+                                                             val_ratio=0.2,
+                                                             seed=config["seed"])
+    
+    print(f"Train: {len(train_dataset)}, Val: {len(val_dataset)}, Test: {len(test_dataset)}")
+    
+    # Dataloaders
+    train_loader = DataLoader(train_dataset, batch_size=config["batch_size"], shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=config["batch_size"], shuffle=False)
+    test_loader = DataLoader(test_dataset, batch_size=config["batch_size"], shuffle=False)
+
+    # Model
+    model = build_model(
+        model_name=config["model_name"],
+        in_channels=in_channels,
+        hidden_channels=config["hidden_channels"],
+        num_classes=num_classes,
+        num_layers=config["num_layers"],
+        dropout=config["dropout"]
+    ).to(device)
+
+    optimizer = torch.optim.Adam(
+        model.parameters()
+        lr = config["lr"]
+        weight_decay = config["weight_decay"]
+    )
+
+    # training loop 
+    best_val_loss = float("inf")
+    patience = config["early_stopping_patience"]
+    patience_counter = 0
+
+    for epoch in range(1, config["max_epochs"]+1):
+        train_loss = train_one_epoch(model, train_loader, optimizer, device)
+        val_loss, val_acc = evaluate(model, val_loader, device)
+
+        print(f"Epoch: {epoch:03d}, Train Loss: {train_loss:.4f}, Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.4f}")
+
+        # Early stopping    
+        if val_loss < best_val_loss - 1e-4:
+            best_val_loss = val_loss
+            best_state_dict = model.state_dict()
+            patience_counter = 0
+        else:
+            patience_counter += 1
+            if patience_counter >= patience:
+                print(f"Early stopping at epoch {epoch}.")
+                break
+
+    # load best model
+    if best_state_dict is not None:
+        model.load_state_dict(best_state_dict)
+        
+    # evaluate on test set
+    test_loss, test_acc = evaluate(model, test_loader, device)
+    print(f"Test Loss: {test_loss:.4f}, Test Acc: {test_acc:.4f}")
+
+    # collect logits/probs for calibration (to be used later on)
+    train_outputs = collect_logits_and_probs(model, train_loader, device)
+    val_outputs = collect_logits_and_probs(model, val_loader, device)
+    test_outputs = collect_logits_and_probs(model, test_loader, device)
+
+    np.savez(
+        f"outputs_{dataset_name}_{config['model_name']}.npz"
+        train=train_outputs,
+        val=val_outputs,
+        test=test_outputs
+    )
+    print(f"Saved logits and probs to outputs_{dataset_name}_{config['model_name']}.npz")
+
+    if __name__ == "__main__":
+        main(CONFIG)
+
+
+
+
+
+

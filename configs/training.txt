@@ -1,0 +1,14 @@
+{
+    "dataset_name": "PROTEINS",
+    "model_name": "gin",
+    "hidden_channels": 64,
+    "num_layers": 3,
+    "dropout": 0.5,
+    "batch_size": 64,
+    "lr": 0.001,
+    "weight_decay": 0.0005,
+    "max_epochs": 300,
+    "early_stopping_patience": 100,
+    "device": "cpu",
+    "seed": 42
+}

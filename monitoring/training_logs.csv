@@ -1,0 +1,2 @@
+experiment_id,dataset_name,gnn_type,max_epochs,patience,loss,accuracy,hidden_layers,num_layers,dropout,batch_size,lr,weight_decay,seed
+exp_101225_1946,MUTAG,gcn,300,100,0.5937556028366089,0.7368421052631579,64,3,0.5,64,0.001,0.0005,42

@@ -1,0 +1,2 @@
+experiment_id,dataset,gnn_type,ece_test,nll_test,brier_test,num_classes,n_bins
+exp_101225_1946,MUTAG,gcn,0.1588989574658243,0.5937556,0.39672799050308305,2,10

@@ -1,31 +1,25 @@
 import random
+import os
+import csv
+from datetime import datetime
 import numpy as np
 from typing import Tuple, Dict
+import json
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.datasets import TUDataset
 from torch_geometric.loader import DataLoader
-from torch_geometric.nn import GCNConv, SAGEConv, GINConv, global_m
+from torch_geometric.nn import GCNConv, SAGEConv, GINConv, global_mean_pool
 
 
 # 1. Configuration
 
-CONFIG = {
-"dataset_name": "MUTAG",  # can change to "PROTEINS" etc..
-"model_name": "gcn",      # choose between gcn, graphsage,gin
-"hidden_layers": 64,
-"num_layers": 3,
-"dropout": 0.5,
-"batch_size": 64,
-"lr": 1e-3,
-"weight_decay": 5e-4,
-"max_epochs": 300,
-"early_stopping_patience": 30,
-"device": "cuda" if torch.cuda.is_available() else "cpu",
-"seed": 42
-}
+CONFIG_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "training.txt"))
+
+with open(CONFIG_PATH, "r") as f:
+    CONFIG = json.load(f)
 
 # 2. Seeding
 
@@ -38,7 +32,7 @@ def set_seed(seed: int):
 
 # 3. Dataset load & split
 
-def load_tu_dataset(name, root: str = "./data") -> TUDataset:
+def load_tu_dataset(name, root: str = "../data") -> TUDataset:
     dataset = TUDataset(root=root, name=name)
     return dataset
 
@@ -162,6 +156,7 @@ class GIN(torch.nn.Module):
 
 def build_model(model_name, 
                 in_channels,
+                hidden_channels,
                 num_classes,
                 num_layers,
                 dropout) -> nn.Module:
@@ -256,11 +251,29 @@ def collect_logits_and_probs(model, loader, device) -> Dict[str, np.ndarray]:
 def main(config):
     set_seed(config["seed"])
 
+    # Define experiment ID based on current date and time
+    now = datetime.now()
+    experiment_id = now.strftime("exp_%d%m%y_%H%M")
+
+    # Define project root directory (one level above this script)
+    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+    # Monitoring directory and log file
+    monitoring_dir = os.path.join(root_dir, "monitoring")
+    os.makedirs(monitoring_dir, exist_ok=True)
+    log_path = os.path.join(monitoring_dir, "training_logs.csv")
+
+    # Training outputs directory for this experiment
+    outputs_root_dir = os.path.join(root_dir, "training_outputs")
+    experiment_output_dir = os.path.join(outputs_root_dir, experiment_id)
+    os.makedirs(experiment_output_dir, exist_ok=True)
+
 
     device = torch.device(config["device"])
     # load dataset
-    dataset = load_tu_dataset(config["dataset_name"])
-    print(f"Loaded dataset {config["dataset_name"]} with {len(dataset)} graphs.")
+    dataset_name = config["dataset_name"]
+    dataset = load_tu_dataset(dataset_name)
+    print(f"Loaded dataset {dataset_name} with {len(dataset)} graphs.")
 
     num_classes = dataset.num_classes
     in_channels = dataset.num_node_features
@@ -289,8 +302,8 @@ def main(config):
     ).to(device)
 
     optimizer = torch.optim.Adam(
-        model.parameters()
-        lr = config["lr"]
+        model.parameters(),
+        lr = config["lr"],
         weight_decay = config["weight_decay"]
     )
 
@@ -298,6 +311,7 @@ def main(config):
     best_val_loss = float("inf")
     patience = config["early_stopping_patience"]
     patience_counter = 0
+    best_state_dict = None
 
     for epoch in range(1, config["max_epochs"]+1):
         train_loss = train_one_epoch(model, train_loader, optimizer, device)
@@ -321,27 +335,4 @@ def main(config):
         model.load_state_dict(best_state_dict)
         
     # evaluate on test set
-    test_loss, test_acc = evaluate(model, test_loader, device)
-    print(f"Test Loss: {test_loss:.4f}, Test Acc: {test_acc:.4f}")
-
-    # collect logits/probs for calibration (to be used later on)
-    train_outputs = collect_logits_and_probs(model, train_loader, device)
-    val_outputs = collect_logits_and_probs(model, val_loader, device)
-    test_outputs = collect_logits_and_probs(model, test_loader, device)
-
-    np.savez(
-        f"outputs_{dataset_name}_{config['model_name']}.npz"
-        train=train_outputs,
-        val=val_outputs,
-        test=test_outputs
-    )
-    print(f"Saved logits and probs to outputs_{dataset_name}_{config['model_name']}.npz")
-
-    if __name__ == "__main__":
-        main(CONFIG)
-
-
-
-
-
-
+    test_loss, test_acc = evaluate(model, test_loader

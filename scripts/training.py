@@ -335,4 +335,52 @@ def main(config):
         model.load_state_dict(best_state_dict)
         
     # evaluate on test set
-    test_loss, test_acc = evaluate(model, test_loader
+    test_loss, test_acc = evaluate(model, test_loader, device)
+    print(f"Test Loss: {test_loss:.4f}, Test Acc: {test_acc:.4f}")
+
+    # collect logits/probs for calibration (to be used later on)
+    train_outputs = collect_logits_and_probs(model, train_loader, device)
+    val_outputs = collect_logits_and_probs(model, val_loader, device)
+    test_outputs = collect_logits_and_probs(model, test_loader, device)
+
+    output_file_path = os.path.join(
+        experiment_output_dir,
+        f"outputs_{dataset_name}_{config['model_name']}.npz"
+    )
+    np.savez(
+        output_file_path,
+        train=train_outputs,
+        val=val_outputs,
+        test=test_outputs
+    )
+    print(f"Saved logits and probs to {output_file_path}")
+
+    # Append experiment information to monitoring/training_logs.csv
+    log_row = {
+        "experiment_id": experiment_id,
+        "dataset_name": dataset_name,
+        "gnn_type": config["model_name"],
+        "max_epochs": config["max_epochs"],
+        "patience": config["early_stopping_patience"],
+        "loss": test_loss,
+        "accuracy": test_acc,
+        "hidden_layers": config["hidden_channels"],
+        "num_layers": config["num_layers"],
+        "dropout": config["dropout"],
+        "batch_size": config["batch_size"],
+        "lr": config["lr"],
+        "weight_decay": config["weight_decay"],
+        "seed": config["seed"],
+    }
+
+    file_exists = os.path.isfile(log_path)
+    with open(log_path, "a", newline="") as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=list(log_row.keys()))
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(log_row)
+
+    print(f"Appended training log to {log_path}")
+
+if __name__ == "__main__":
+    main(CONFIG)

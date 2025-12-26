@@ -15,7 +15,7 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from src.calibrators.gog_temperature_gnn import GoGTemperatureGNN
 from src.gog.knn import knn_cosine_graph, make_undirected
-from src.gog.features import build_gog_node_features
+from src.gog.features import build_gog_node_features, build_gog_node_features_v2
 from src.io.experiment_io import (
     get_experiment_dir,
     find_npz_in_experiment_dir,
@@ -186,11 +186,10 @@ def main():
     npz_path = find_npz_in_experiment_dir(exp_dir)
     # infer dataset & gnn_type from filename
     # e.g. outputs_PROTEINS_gin.npz
-    base = os.path.basename(npz_path)
-    parts = base.replace(".npz", "").split("_")
-    dataset_name = parts[1]
-    gnn_type = parts[2]
-    seed = cfg.get("seed", -1)   # prosorina meta apo config
+    dataset_name = str(cfg["dataset_name"])
+    gnn_type = str(cfg["model_name"])
+    seed = int(cfg["seed"])
+    device = torch.device(str(cfg["device"]))
     print(f"[OK] Found outputs: {npz_path}")
 
     # 2) Load outputs
@@ -227,12 +226,9 @@ def main():
     print("[OK] Masks sanity check passed")
 
     # 5) Build GoG edges
-    k = 10  # για αρχή (μπορεί να γίνει config αργότερα)
+    gog_k = int(cfg["gog_k"])  
 
-    edge_index, edge_weight = knn_cosine_graph(
-        merged["embeddings"], k=k
-    )
-
+    edge_index, edge_weight = knn_cosine_graph(merged["embeddings"], k=gog_k)
     edge_index, edge_weight = make_undirected(edge_index, edge_weight)
 
     print("[OK] GoG edges built")
@@ -252,10 +248,27 @@ def main():
 
     #6) Build GoG node features 
 
-    X = build_gog_node_features(
-        merged["probs"],
-        topk=2  # για binary datasets
-    )
+    topk_probs = int(cfg["gog_topk_probs"])
+    feature_version = int(cfg["feature_version"])
+    neighbor_use_edge_weight = bool(cfg["neighbor_use_edge_weight"])
+
+    if feature_version == 1:
+        X = build_gog_node_features(
+            merged["probs"],
+            topk=topk_probs
+        )
+    elif feature_version == 2:
+        X = build_gog_node_features_v2(
+            merged["probs"],
+            edge_index=edge_index,                 # numpy (2,E)
+            topk=topk_probs,
+            edge_weight=edge_weight,               # numpy (E,)
+            use_edge_weight=neighbor_use_edge_weight
+        )
+    else:
+        raise ValueError(f"[ERROR] Unknown feature_version={feature_version}. Use 1 or 2.")
+
+    print(f"[INFO] Features: version={feature_version} | use_edge_weight={neighbor_use_edge_weight}")
 
     print("[OK] GoG node features built")
     print("  X shape:", X.shape)
@@ -310,7 +323,7 @@ def main():
         logits_val = data.logits[data.val_mask]
         labels_val = data.y[data.val_mask]
 
-    T_ts = fit_temperature_scaling(logits_val, labels_val, max_iter=200)
+    T_ts = fit_temperature_scaling(logits_val, labels_val, max_iter=int(cfg["ts_max_iter"]))
     print(f"[TS] Learned temperature T = {T_ts:.6f}")
 
     # 8) Initialize calibrator GNN 
@@ -320,10 +333,10 @@ def main():
 
     calibrator = GoGTemperatureGNN(
         in_dim=data.x.shape[1],
-        hidden_dim=32,
-        gnn_type="gat",   # ξεκινάμε με GAT (GATS analogy)
-        dropout=0.2,
-        T0=1.0,
+        hidden_dim=int(cfg["calibrator_hidden_dim"]),
+        gnn_type=str(cfg["calibrator_gnn_type"]),
+        dropout=float(cfg["calibrator_dropout"]),
+        T0=float(cfg["calibrator_T0"]),
     ).to(device)
 
     # Forward sanity check
@@ -340,10 +353,10 @@ def main():
     print("[OK] Temperature sanity check passed")
 
     # 9) Train calibrator on val split only (post-hoc) 
-    lr = 1e-3
-    weight_decay = 5e-4
-    max_epochs = 500
-    patience = 50
+    lr = float(cfg["calibrator_lr"])
+    weight_decay = float(cfg["calibrator_weight_decay"])
+    max_epochs = int(cfg["calibrator_max_epochs"])
+    patience = int(cfg["calibrator_patience"])
 
     optimizer = torch.optim.Adam(calibrator.parameters(), lr=lr, weight_decay=weight_decay)
 
@@ -424,9 +437,9 @@ def main():
     brier_ts = brier_torch(probs_ts_test, labels_test, num_classes)
 
     # ECE (numpy)
-    ece_uncal = ece_numpy(probs_uncal_test.cpu().numpy(), labels_test.cpu().numpy(), n_bins=10)
-    ece_cal = ece_numpy(probs_cal_test.cpu().numpy(), labels_test.cpu().numpy(), n_bins=10)
-    ece_ts = ece_numpy(probs_ts_test.cpu().numpy(), labels_test.cpu().numpy(), n_bins=10)
+    ece_uncal = ece_numpy(probs_uncal_test.cpu().numpy(), labels_test.cpu().numpy(), n_bins=int(cfg["ece_n_bins"]))
+    ece_cal = ece_numpy(probs_cal_test.cpu().numpy(), labels_test.cpu().numpy(), n_bins=int(cfg["ece_n_bins"]))
+    ece_ts = ece_numpy(probs_ts_test.cpu().numpy(), labels_test.cpu().numpy(), n_bins=int(cfg["ece_n_bins"]))
 
     print("\n===== TEST METRICS =====")
     print(f"Uncalibrated: NLL={nll_uncal:.6f} | Brier={brier_uncal:.6f} | ECE={ece_uncal:.6f}")
@@ -439,7 +452,7 @@ def main():
     reliability_diagram(
         probs_uncal_test.cpu().numpy(),
         labels_test.cpu().numpy(),
-        n_bins=10,
+        n_bins=int(cfg["ece_n_bins"]),
         save_path=os.path.join(plots_dir, "reliability_uncal.png"),
         title="Reliability Diagram (Uncalibrated)",
     )
@@ -447,7 +460,7 @@ def main():
     reliability_diagram(
         probs_ts_test.cpu().numpy(),
         labels_test.cpu().numpy(),
-        n_bins=10,
+        n_bins=int(cfg["ece_n_bins"]),
         save_path=os.path.join(plots_dir, "reliability_ts.png"),
         title="Reliability Diagram (Temperature Scaling)",
     )
@@ -455,7 +468,7 @@ def main():
     reliability_diagram(
         probs_cal_test.cpu().numpy(),
         labels_test.cpu().numpy(),
-        n_bins=10,
+        n_bins=int(cfg["ece_n_bins"]),
         save_path=os.path.join(plots_dir, "reliability_gog.png"),
         title="Reliability Diagram (GoG Calibration)",
     )
@@ -464,7 +477,7 @@ def main():
     moving_average_calibration(
         probs_uncal_test.cpu().numpy(),
         labels_test.cpu().numpy(),
-        window_size=20,
+        window_size=int(cfg["moving_avg_window_size"]),
         save_path=os.path.join(plots_dir, "moving_uncal.png"),
         title="Moving-average Calibration (Uncalibrated)",
     )
@@ -472,7 +485,7 @@ def main():
     moving_average_calibration(
         probs_ts_test.cpu().numpy(),
         labels_test.cpu().numpy(),
-        window_size=20,
+        window_size=int(cfg["moving_avg_window_size"]),
         save_path=os.path.join(plots_dir, "moving_ts.png"),
         title="Moving-average Calibration (Temperature Scaling)",
     )
@@ -480,7 +493,7 @@ def main():
     moving_average_calibration(
         probs_cal_test.cpu().numpy(),
         labels_test.cpu().numpy(),
-        window_size=20,
+        window_size=int(cfg["moving_avg_window_size"]),
         save_path=os.path.join(plots_dir, "moving_gog.png"),
         title="Moving-average Calibration (GoG Calibration)",
     )
@@ -495,7 +508,7 @@ def main():
         nll=nll_uncal,
         brier=brier_uncal,
         ece=ece_uncal,
-        k=-1,
+        k=gog_k,
         seed=seed,
     )
 
@@ -508,7 +521,7 @@ def main():
         nll=nll_ts,
         brier=brier_ts,
         ece=ece_ts,
-        k=-1,
+        k=gog_k,
         seed=seed,
     )
 
@@ -521,7 +534,7 @@ def main():
         nll=nll_cal,
         brier=brier_cal,
         ece=ece_cal,
-        k=k,
+        k=gog_k,
         seed=seed,
     )
 

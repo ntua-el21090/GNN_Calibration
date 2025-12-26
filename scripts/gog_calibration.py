@@ -5,7 +5,10 @@ import numpy as np
 import torch
 from torch_geometric.data import Data
 import copy
+import torch.nn as nn
 import torch.nn.functional as F
+import csv
+from datetime import datetime
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, PROJECT_ROOT)
@@ -18,9 +21,58 @@ from src.io.experiment_io import (
     find_npz_in_experiment_dir,
     load_experiment_outputs,
 )
-
+from scripts.initial_analysis import reliability_diagram, moving_average_calibration
 
 CONFIG_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "gog_calibration.txt"))
+
+def log_gog_results(
+    root_dir: str,
+    experiment_id: str,
+    dataset: str,
+    gnn_type: str,
+    method: str,          # "uncalibrated" | "TS" | "GoG"
+    nll: float,
+    brier: float,
+    ece: float,
+    k: int,
+    seed: int,
+):
+    monitoring_dir = os.path.join(root_dir, "monitoring")
+    os.makedirs(monitoring_dir, exist_ok=True)
+
+    csv_path = os.path.join(monitoring_dir, "gog_calibration_logs.csv")
+    file_exists = os.path.isfile(csv_path)
+
+    with open(csv_path, mode="a", newline="") as f:
+        writer = csv.writer(f)
+
+        if not file_exists:
+            writer.writerow([
+                "experiment_id",
+                "dataset",
+                "gnn_type",
+                "method",
+                "nll",
+                "brier",
+                "ece",
+                "k",
+                "seed",
+                "timestamp",
+            ])
+
+        writer.writerow([
+            experiment_id,
+            dataset,
+            gnn_type,
+            method,
+            f"{nll:.6f}",
+            f"{brier:.6f}",
+            f"{ece:.6f}",
+            k,
+            seed,
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        ])
+
 
 #  Merge splits into global arrays
 
@@ -82,6 +134,38 @@ def ece_numpy(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10) -> float:
             ece += (in_bin.sum() / N) * abs(acc_bin - conf_bin)
     return float(ece)
 
+class TemperatureScaler(nn.Module):
+    def __init__(self, init_T: float = 1.0):
+        super().__init__()
+        # optimize log_T to ensure T>0
+        self.log_T = nn.Parameter(torch.log(torch.tensor([init_T], dtype=torch.float)))
+
+    def forward(self, logits: torch.Tensor) -> torch.Tensor:
+        T = torch.exp(self.log_T)  # positive
+        return logits / T
+
+
+def fit_temperature_scaling(logits_val: torch.Tensor, labels_val: torch.Tensor, max_iter: int = 200) -> float:
+    """
+    Fits a single scalar temperature T on validation logits by minimizing NLL.
+    Returns T (float).
+    """
+    scaler = TemperatureScaler(init_T=1.0).to(logits_val.device)
+
+    optimizer = torch.optim.LBFGS([scaler.log_T], lr=0.1, max_iter=max_iter, line_search_fn="strong_wolfe")
+
+    def closure():
+        optimizer.zero_grad()
+        scaled = scaler(logits_val)
+        loss = F.cross_entropy(scaled, labels_val)
+        loss.backward()
+        return loss
+
+    optimizer.step(closure)
+
+    T = float(torch.exp(scaler.log_T).detach().cpu().item())
+    return T
+
 
 def main():
     if not os.path.isfile(CONFIG_PATH):
@@ -100,6 +184,13 @@ def main():
     # 1) Locate npz
     exp_dir = get_experiment_dir(root_dir, experiment_id)
     npz_path = find_npz_in_experiment_dir(exp_dir)
+    # infer dataset & gnn_type from filename
+    # e.g. outputs_PROTEINS_gin.npz
+    base = os.path.basename(npz_path)
+    parts = base.replace(".npz", "").split("_")
+    dataset_name = parts[1]
+    gnn_type = parts[2]
+    seed = cfg.get("seed", -1)   # prosorina meta apo config
     print(f"[OK] Found outputs: {npz_path}")
 
     # 2) Load outputs
@@ -214,6 +305,14 @@ def main():
 
     print("[OK] GoG Data sanity check passed")
 
+    # TS baseline: fit global T on VAL only 
+    with torch.no_grad():
+        logits_val = data.logits[data.val_mask]
+        labels_val = data.y[data.val_mask]
+
+    T_ts = fit_temperature_scaling(logits_val, labels_val, max_iter=200)
+    print(f"[TS] Learned temperature T = {T_ts:.6f}")
+
     # 8) Initialize calibrator GNN 
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -286,6 +385,16 @@ def main():
         calibrator.load_state_dict(best_state)
         print("[OK] Loaded best calibrator state")
 
+    # make plots
+
+    plots_dir = os.path.join(
+        root_dir,
+        "training_outputs",
+        experiment_id,
+        "gog_calibration"
+    )
+    os.makedirs(plots_dir, exist_ok=True)
+
 
     # 10) Evaluate on test 
     calibrator.eval()
@@ -294,30 +403,129 @@ def main():
         scaled_logits = data.logits / T.unsqueeze(1)
         probs_cal = probs_from_logits_torch(scaled_logits)
         probs_uncal = probs_from_logits_torch(data.logits)
+        probs_ts = probs_from_logits_torch(data.logits / T_ts)  # temperature scaling probs
 
     # Select test subset
     test_idx = data.test_mask
     labels_test = data.y[test_idx]
     probs_uncal_test = probs_uncal[test_idx]
     probs_cal_test = probs_cal[test_idx]
+    probs_ts_test = probs_ts[test_idx]
 
     num_classes = data.logits.shape[1]
 
     # NLL/Brier (torch)
     nll_uncal = nll_torch(probs_uncal_test, labels_test)
     nll_cal = nll_torch(probs_cal_test, labels_test)
+    nll_ts = nll_torch(probs_ts_test, labels_test)
 
     brier_uncal = brier_torch(probs_uncal_test, labels_test, num_classes)
     brier_cal = brier_torch(probs_cal_test, labels_test, num_classes)
+    brier_ts = brier_torch(probs_ts_test, labels_test, num_classes)
 
     # ECE (numpy)
     ece_uncal = ece_numpy(probs_uncal_test.cpu().numpy(), labels_test.cpu().numpy(), n_bins=10)
     ece_cal = ece_numpy(probs_cal_test.cpu().numpy(), labels_test.cpu().numpy(), n_bins=10)
+    ece_ts = ece_numpy(probs_ts_test.cpu().numpy(), labels_test.cpu().numpy(), n_bins=10)
 
     print("\n===== TEST METRICS =====")
     print(f"Uncalibrated: NLL={nll_uncal:.6f} | Brier={brier_uncal:.6f} | ECE={ece_uncal:.6f}")
+    print(f"TS (global) : NLL={nll_ts:.6f} | Brier={brier_ts:.6f} | ECE={ece_ts:.6f}")
     print(f"GoG-Calibr. : NLL={nll_cal:.6f} | Brier={brier_cal:.6f} | ECE={ece_cal:.6f}")
     print("========================\n")
+
+
+    # ---- RELIABILITY DIAGRAMS ----
+    reliability_diagram(
+        probs_uncal_test.cpu().numpy(),
+        labels_test.cpu().numpy(),
+        n_bins=10,
+        save_path=os.path.join(plots_dir, "reliability_uncal.png"),
+        title="Reliability Diagram (Uncalibrated)",
+    )
+
+    reliability_diagram(
+        probs_ts_test.cpu().numpy(),
+        labels_test.cpu().numpy(),
+        n_bins=10,
+        save_path=os.path.join(plots_dir, "reliability_ts.png"),
+        title="Reliability Diagram (Temperature Scaling)",
+    )
+
+    reliability_diagram(
+        probs_cal_test.cpu().numpy(),
+        labels_test.cpu().numpy(),
+        n_bins=10,
+        save_path=os.path.join(plots_dir, "reliability_gog.png"),
+        title="Reliability Diagram (GoG Calibration)",
+    )
+
+    # ---- MOVING-AVERAGE CALIBRATION ----
+    moving_average_calibration(
+        probs_uncal_test.cpu().numpy(),
+        labels_test.cpu().numpy(),
+        window_size=20,
+        save_path=os.path.join(plots_dir, "moving_uncal.png"),
+        title="Moving-average Calibration (Uncalibrated)",
+    )
+
+    moving_average_calibration(
+        probs_ts_test.cpu().numpy(),
+        labels_test.cpu().numpy(),
+        window_size=20,
+        save_path=os.path.join(plots_dir, "moving_ts.png"),
+        title="Moving-average Calibration (Temperature Scaling)",
+    )
+
+    moving_average_calibration(
+        probs_cal_test.cpu().numpy(),
+        labels_test.cpu().numpy(),
+        window_size=20,
+        save_path=os.path.join(plots_dir, "moving_gog.png"),
+        title="Moving-average Calibration (GoG Calibration)",
+    )
+
+    # ---- CSV LOGGING ----
+    log_gog_results(
+        root_dir=root_dir,
+        experiment_id=experiment_id,
+        dataset=dataset_name,
+        gnn_type=gnn_type,
+        method="uncalibrated",
+        nll=nll_uncal,
+        brier=brier_uncal,
+        ece=ece_uncal,
+        k=-1,
+        seed=seed,
+    )
+
+    log_gog_results(
+        root_dir=root_dir,
+        experiment_id=experiment_id,
+        dataset=dataset_name,
+        gnn_type=gnn_type,
+        method="TS",
+        nll=nll_ts,
+        brier=brier_ts,
+        ece=ece_ts,
+        k=-1,
+        seed=seed,
+    )
+
+    log_gog_results(
+        root_dir=root_dir,
+        experiment_id=experiment_id,
+        dataset=dataset_name,
+        gnn_type=gnn_type,
+        method="GoG",
+        nll=nll_cal,
+        brier=brier_cal,
+        ece=ece_cal,
+        k=k,
+        seed=seed,
+    )
+
+    print("[OK] Results logged to monitoring/gog_calibration_logs.csv")
 
     with torch.no_grad():
         T_test = T[data.test_mask]

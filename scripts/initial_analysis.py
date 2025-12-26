@@ -87,6 +87,52 @@ def reliability_diagram(probs, labels, n_bins=10, save_path=None, title="Reliabi
         plt.savefig(save_path, bbox_inches="tight")
     plt.close()
 
+def moving_average_calibration(probs, labels, window_size=20, save_path=None, title="Moving-average Calibration"):
+    """
+    Moving-average calibration curve:
+    - Sort samples by confidence
+    - Slide a window over them
+    - Plot mean confidence vs mean accuracy per window
+    """
+    confidences = probs.max(axis=1)
+    preds = probs.argmax(axis=1)
+    accuracies = (preds == labels).astype(float)
+
+    order = np.argsort(confidences)
+    confidences_sorted = confidences[order]
+    accuracies_sorted = accuracies[order]
+
+    n = len(confidences_sorted)
+    if n == 0:
+        return
+
+    window_size = int(window_size)
+    if window_size < 1:
+        window_size = 1
+    if window_size > n:
+        window_size = n
+
+    mov_confs = []
+    mov_accs = []
+
+    for start in range(0, n - window_size + 1):
+        end = start + window_size
+        mov_confs.append(confidences_sorted[start:end].mean())
+        mov_accs.append(accuracies_sorted[start:end].mean())
+
+    mov_confs = np.array(mov_confs)
+    mov_accs = np.array(mov_accs)
+
+    plt.figure()
+    plt.plot([0, 1], [0, 1], linestyle="--")
+    plt.plot(mov_confs, mov_accs)
+    plt.xlabel("Confidence")
+    plt.ylabel("Accuracy")
+    plt.title(title)
+    if save_path is not None:
+        plt.savefig(save_path, bbox_inches="tight")
+    plt.close()
+
 def run_full_analysis():
     """
     Runs ECE, NLL, Brier and saves a reliability diagram for the test set
@@ -157,6 +203,18 @@ def run_full_analysis():
             title=f"Reliability (test) - {base_name}"
         )
         print(f"Saved reliability diagram to {fig_path}")
+
+        # Save moving-average calibration plot for test set
+        window_size = max(10, len(test_labels) // 10)
+        ma_fig_path = os.path.join(exp_dir, f"moving_calibration_{base_name}_test.png")
+        moving_average_calibration(
+            test_probs,
+            test_labels,
+            window_size=window_size,
+            save_path=ma_fig_path,
+            title=f"Moving-average Calibration (test) - {base_name}"
+        )
+        print(f"Saved moving-average calibration plot to {ma_fig_path}")
 
 
 if __name__ == "__main__":

@@ -37,23 +37,63 @@ def load_tu_dataset(name, root: str = "../data") -> TUDataset:
     return dataset
 
 def split_dataset(dataset, train_ratio=0.6, val_ratio=0.2, seed=42):
+    """Returns train/val/test index lists."""
     num_graphs = len(dataset)
     indices = list(range(num_graphs))
     rng = np.random.default_rng(seed)
     rng.shuffle(indices)
 
     train_end = int(train_ratio * num_graphs)
-    val_end = int((train_ratio + val_ratio)* num_graphs)
+    val_end = int((train_ratio + val_ratio) * num_graphs)
 
     train_idx = indices[:train_end]
     val_idx = indices[train_end:val_end]
     test_idx = indices[val_end:]
 
-    train_dataset = dataset[train_idx]
-    val_dataset = dataset[val_idx]
-    test_dataset = dataset[test_idx]
+    return train_idx, val_idx, test_idx
 
-    return train_dataset, val_dataset, test_dataset
+
+def materialize_subset_with_metadata(dataset, indices):
+    """Materialize a subset as a list of Data objects with persistent metadata.
+
+    NOTE: For InMemoryDataset, `dataset[i]` returns a new Data object each time.
+    So attaching attributes to a previously fetched object does NOT persist.
+    We therefore create the Data objects once, attach metadata, and pass the list
+    directly to the DataLoader.
+    """
+    data_list = []
+    for orig_id in indices:
+        g = dataset[int(orig_id)]
+
+        # original dataset index as a tensor so Batch can concatenate it
+        g.graph_id = torch.tensor([int(orig_id)], dtype=torch.long)
+
+        num_nodes = int(g.num_nodes)
+        num_edges = int(g.num_edges)
+        avg_degree = (2.0 * num_edges / num_nodes) if num_nodes > 0 else 0.0
+        density = (2.0 * num_edges / (num_nodes * (num_nodes - 1))) if num_nodes > 1 else 0.0
+
+        g.graph_stats = torch.tensor([num_nodes, num_edges, avg_degree, density], dtype=torch.float)
+        data_list.append(g)
+
+    return data_list
+
+def attach_graph_metadata(subset, original_indices):
+    """
+    Attach graph_id (original dataset index) and simple structural stats to each graph.
+    graph_stats = [num_nodes, num_edges, avg_degree, density]
+    """
+    for local_i, orig_id in enumerate(original_indices):
+        g = subset[local_i]
+        # original dataset index
+        g.graph_id = int(orig_id)
+
+        num_nodes = int(g.num_nodes)
+        num_edges = int(g.num_edges)
+        avg_degree = (2.0 * num_edges / num_nodes) if num_nodes > 0 else 0.0
+        density = (2.0 * num_edges / (num_nodes * (num_nodes - 1))) if num_nodes > 1 else 0.0
+
+        g.graph_stats = torch.tensor([num_nodes, num_edges, avg_degree, density], dtype=torch.float)
 
 # 4. GNN Models
 
@@ -70,19 +110,20 @@ class GCN(torch.nn.Module):
         self.lin = nn.Linear(hidden_channels, out_channels)
         self.dropout = dropout
 
-    def forward(self, x, edge_index, batch):
-        # GNN layers
+    def encode(self, x, edge_index, batch):
         for conv in self.convs:
             x = conv(x, edge_index)
             x = F.relu(x)
             x = F.dropout(x, p=self.dropout, training=self.training)
-
-        # Global pooling (graph-level embedding)
         x = global_mean_pool(x, batch)
-
-        # Final classification layer
-        x = self.lin(x)
         return x
+
+    def forward(self, x, edge_index, batch, return_embedding: bool = False):
+        h = self.encode(x, edge_index, batch)
+        logits = self.lin(h)
+        if return_embedding:
+            return logits, h
+        return logits
 
 
 class GraphSAGE(torch.nn.Module):
@@ -98,15 +139,20 @@ class GraphSAGE(torch.nn.Module):
         self.lin = nn.Linear(hidden_channels, out_channels)
         self.dropout = dropout
 
-    def forward(self, x, edge_index, batch):
+    def encode(self, x, edge_index, batch):
         for conv in self.convs:
             x = conv(x, edge_index)
             x = F.relu(x)
             x = F.dropout(x, p=self.dropout, training=self.training)
-
         x = global_mean_pool(x, batch)
-        x = self.lin(x)
         return x
+
+    def forward(self, x, edge_index, batch, return_embedding: bool = False):
+        h = self.encode(x, edge_index, batch)
+        logits = self.lin(h)
+        if return_embedding:
+            return logits, h
+        return logits
 
 
 class GIN(torch.nn.Module):
@@ -143,15 +189,20 @@ class GIN(torch.nn.Module):
 
         self.lin = nn.Linear(hidden_channels, out_channels)
 
-    def forward(self, x, edge_index, batch):
+    def encode(self, x, edge_index, batch):
         for conv in self.convs:
             x = conv(x, edge_index)
             x = F.relu(x)
             x = F.dropout(x, p=self.dropout, training=self.training)
-
         x = global_mean_pool(x, batch)
-        x = self.lin(x)
         return x
+
+    def forward(self, x, edge_index, batch, return_embedding: bool = False):
+        h = self.encode(x, edge_index, batch)
+        logits = self.lin(h)
+        if return_embedding:
+            return logits, h
+        return logits
     
 
 def build_model(model_name, 
@@ -222,27 +273,39 @@ def collect_logits_and_probs(model, loader, device) -> Dict[str, np.ndarray]:
     all_probs = []
     all_preds = []
     all_labels = []
+    all_embeddings = []
+    all_graph_ids = []
+    all_graph_stats = []
 
     for batch in loader:
         batch = batch.to(device)
-        out = model(batch.x, batch.edge_index, batch.batch) # logits
+        out, emb = model(batch.x, batch.edge_index, batch.batch, return_embedding=True)
         probs = F.softmax(out, dim=1)
         
         all_logits.append(out.cpu().numpy())
         all_probs.append(probs.cpu().numpy())
         all_preds.append(out.argmax(dim=1).cpu().numpy())
         all_labels.append(batch.y.cpu().numpy())
+        all_embeddings.append(emb.cpu().numpy())
+        all_graph_ids.append(batch.graph_id.cpu().numpy())
+        all_graph_stats.append(batch.graph_stats.cpu().numpy())
 
     logits = np.concatenate(all_logits, axis=0)
     probs = np.concatenate(all_probs, axis=0)
     preds = np.concatenate(all_preds, axis=0)
     labels = np.concatenate(all_labels, axis=0)
+    embeddings = np.concatenate(all_embeddings, axis=0)
+    graph_ids = np.concatenate(all_graph_ids, axis=0)
+    graph_stats = np.concatenate(all_graph_stats, axis=0)
 
     return {
         "logits": logits, 
         "probs": probs, 
         "preds": preds, 
-        "labels": labels
+        "labels": labels,
+        "embeddings": embeddings,
+        "graph_ids": graph_ids,
+        "graph_stats": graph_stats,
     }
 
 
@@ -278,14 +341,22 @@ def main(config):
     num_classes = dataset.num_classes
     in_channels = dataset.num_node_features
 
-    # split dataset
-    train_dataset, val_dataset, test_dataset = split_dataset(dataset,
-                                                             train_ratio=0.6,
-                                                             val_ratio=0.2,
-                                                             seed=config["seed"])
-    
+    # split dataset (indices only)
+    train_idx, val_idx, test_idx = split_dataset(
+        dataset,
+        train_ratio=0.6,
+        val_ratio=0.2,
+        seed=config["seed"],
+    )
+
+    # materialize subsets as lists with persistent metadata
+    train_dataset = materialize_subset_with_metadata(dataset, train_idx)
+    val_dataset = materialize_subset_with_metadata(dataset, val_idx)
+    test_dataset = materialize_subset_with_metadata(dataset, test_idx)
+
     print(f"Train: {len(train_dataset)}, Val: {len(val_dataset)}, Test: {len(test_dataset)}")
-    
+    print("Metadata attached: graph_id and graph_stats")
+
     # Dataloaders
     train_loader = DataLoader(train_dataset, batch_size=config["batch_size"], shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=config["batch_size"], shuffle=False)

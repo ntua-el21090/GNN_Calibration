@@ -1,0 +1,328 @@
+import os
+import json
+import sys 
+import numpy as np
+import torch
+from torch_geometric.data import Data
+import copy
+import torch.nn.functional as F
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, PROJECT_ROOT)
+
+from src.calibrators.gog_temperature_gnn import GoGTemperatureGNN
+from src.gog.knn import knn_cosine_graph, make_undirected
+from src.gog.features import build_gog_node_features
+from src.io.experiment_io import (
+    get_experiment_dir,
+    find_npz_in_experiment_dir,
+    load_experiment_outputs,
+)
+
+
+CONFIG_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "gog_calibration.txt"))
+
+#  Merge splits into global arrays
+
+def merge_splits(train, val, test):
+    def cat(key):
+        return np.concatenate([train[key], val[key], test[key]], axis=0)
+
+    merged = {
+        "embeddings": cat("embeddings"),
+        "logits": cat("logits"),
+        "probs": cat("probs"),
+        "labels": cat("labels"),
+        "graph_ids": cat("graph_ids"),
+        "graph_stats": cat("graph_stats"),
+    }
+
+    n_train = len(train["labels"])
+    n_val = len(val["labels"])
+    n_test = len(test["labels"])
+    N = n_train + n_val + n_test
+
+    train_mask = np.zeros(N, dtype=bool)
+    val_mask = np.zeros(N, dtype=bool)
+    test_mask = np.zeros(N, dtype=bool)
+
+    train_mask[:n_train] = True
+    val_mask[n_train:n_train + n_val] = True
+    test_mask[n_train + n_val:] = True
+
+    return merged, train_mask, val_mask, test_mask
+
+def probs_from_logits_torch(logits: torch.Tensor) -> torch.Tensor:
+    return F.softmax(logits, dim=1)
+
+def nll_torch(probs: torch.Tensor, labels: torch.Tensor) -> float:
+    eps = 1e-12
+    p = probs[torch.arange(labels.shape[0], device=labels.device), labels]
+    return float((-torch.log(p + eps)).mean().detach().cpu())
+
+def brier_torch(probs: torch.Tensor, labels: torch.Tensor, num_classes: int) -> float:
+    y_onehot = F.one_hot(labels, num_classes=num_classes).float()
+    return float(((probs - y_onehot) ** 2).sum(dim=1).mean().detach().cpu())
+
+def ece_numpy(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10) -> float:
+    conf = probs.max(axis=1)
+    preds = probs.argmax(axis=1)
+    acc = (preds == labels).astype(np.float32)
+
+    bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    N = len(labels)
+
+    for i in range(n_bins):
+        lo, hi = bin_edges[i], bin_edges[i + 1]
+        in_bin = (conf > lo) & (conf <= hi)
+        if in_bin.any():
+            acc_bin = acc[in_bin].mean()
+            conf_bin = conf[in_bin].mean()
+            ece += (in_bin.sum() / N) * abs(acc_bin - conf_bin)
+    return float(ece)
+
+
+def main():
+    if not os.path.isfile(CONFIG_PATH):
+        raise FileNotFoundError(f"[ERROR] Missing config file: {CONFIG_PATH}")
+
+    with open(CONFIG_PATH, "r") as f:
+        cfg = json.load(f)
+
+    for k in ["experiment_id", "root_dir"]:
+        if k not in cfg:
+            raise KeyError(f"[ERROR] Missing required key in gog_calibration config: '{k}'")
+
+    experiment_id = cfg["experiment_id"]
+    root_dir = cfg["root_dir"]
+
+    # 1) Locate npz
+    exp_dir = get_experiment_dir(root_dir, experiment_id)
+    npz_path = find_npz_in_experiment_dir(exp_dir)
+    print(f"[OK] Found outputs: {npz_path}")
+
+    # 2) Load outputs
+    train, val, test = load_experiment_outputs(npz_path)
+    print("[OK] Loaded splits:", { "train": len(train["labels"]), "val": len(val["labels"]), "test": len(test["labels"]) })
+
+    # 3) Sanity check keys (must have these for GoG)
+    required = ["logits", "probs", "preds", "labels", "embeddings", "graph_ids", "graph_stats"]
+    for split_name, split in [("train", train), ("val", val), ("test", test)]:
+        missing = [k for k in required if k not in split]
+        if missing:
+            raise KeyError(f"[ERROR] Split '{split_name}' missing keys: {missing}")
+
+    print("[OK] Keys check passed (logits/probs/labels/embeddings/graph_ids/graph_stats).")
+    print("[INFO] Shapes:")
+    print("  train embeddings:", train["embeddings"].shape, "logits:", train["logits"].shape)
+    print("  val   embeddings:", val["embeddings"].shape, "logits:", val["logits"].shape)
+    print("  test  embeddings:", test["embeddings"].shape, "logits:", test["logits"].shape)
+
+    # 4) Merge graph sets and create nodes
+    merged, train_mask, val_mask, test_mask = merge_splits(train, val, test)
+    print ("[OK] Merged splits")
+    print("  Total graphs:", merged["embeddings"].shape[0])
+    print("  Train / Val / Test sizes:",
+        train_mask.sum(), val_mask.sum(), test_mask.sum())
+    
+    assert train_mask.sum() == len(train["labels"])
+    assert val_mask.sum() == len(val["labels"])
+    assert test_mask.sum() == len(test["labels"])
+    assert not np.any(train_mask & val_mask)
+    assert not np.any(train_mask & test_mask)
+    assert not np.any(val_mask & test_mask)
+
+    print("[OK] Masks sanity check passed")
+
+    # 5) Build GoG edges
+    k = 10  # για αρχή (μπορεί να γίνει config αργότερα)
+
+    edge_index, edge_weight = knn_cosine_graph(
+        merged["embeddings"], k=k
+    )
+
+    edge_index, edge_weight = make_undirected(edge_index, edge_weight)
+
+    print("[OK] GoG edges built")
+    print("  edge_index shape:", edge_index.shape)
+    print("  edge_weight shape:", edge_weight.shape)
+
+    num_nodes = merged["embeddings"].shape[0]
+    num_edges = edge_index.shape[1]
+
+    assert edge_index.shape[0] == 2
+    assert num_edges > 0
+    assert edge_index.max() < num_nodes
+    assert edge_index.min() >= 0
+
+    avg_degree = num_edges / num_nodes
+    print(f"[INFO] GoG avg degree ≈ {avg_degree:.2f}")
+
+    #6) Build GoG node features 
+
+    X = build_gog_node_features(
+        merged["probs"],
+        topk=2  # για binary datasets
+    )
+
+    print("[OK] GoG node features built")
+    print("  X shape:", X.shape)
+    print("  Feature stats:")
+    print("    min:", X.min(axis=0))
+    print("    max:", X.max(axis=0))
+
+    assert X.shape[0] == merged["probs"].shape[0]
+    assert not np.isnan(X).any()
+    assert not np.isinf(X).any()
+
+    print("[OK] Node feature sanity check passed")
+
+    # 7) Build PyG Data object for GoG
+
+    data = Data(
+        x=torch.tensor(X, dtype=torch.float),
+        edge_index=torch.tensor(edge_index, dtype=torch.long),
+        edge_weight=torch.tensor(edge_weight, dtype=torch.float),
+    )
+
+    # masks
+    data.train_mask = torch.tensor(train_mask, dtype=torch.bool)
+    data.val_mask = torch.tensor(val_mask, dtype=torch.bool)
+    data.test_mask = torch.tensor(test_mask, dtype=torch.bool)
+
+    # labels + logits (we'll scale logits using per-node temperature)
+    data.y = torch.tensor(merged["labels"], dtype=torch.long)
+    data.logits = torch.tensor(merged["logits"], dtype=torch.float)
+
+    print("[OK] GoG Data object created")
+    print(data)
+    print("  x:", data.x.shape)
+    print("  edge_index:", data.edge_index.shape)
+    print("  y:", data.y.shape)
+    print("  logits:", data.logits.shape)
+    print("  masks:", data.train_mask.sum().item(), data.val_mask.sum().item(), data.test_mask.sum().item())
+
+    assert data.x.shape[0] == data.y.shape[0] == data.logits.shape[0]
+    assert data.edge_index.max().item() < data.x.shape[0]
+    assert data.edge_index.min().item() >= 0
+
+    # masks sanity
+    assert data.train_mask.sum().item() == train_mask.sum()
+    assert data.val_mask.sum().item() == val_mask.sum()
+    assert data.test_mask.sum().item() == test_mask.sum()
+
+    print("[OK] GoG Data sanity check passed")
+
+    # 8) Initialize calibrator GNN 
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    data = data.to(device)
+
+    calibrator = GoGTemperatureGNN(
+        in_dim=data.x.shape[1],
+        hidden_dim=32,
+        gnn_type="gat",   # ξεκινάμε με GAT (GATS analogy)
+        dropout=0.2,
+        T0=1.0,
+    ).to(device)
+
+    # Forward sanity check
+    with torch.no_grad():
+        T = calibrator(data)
+
+    print("[OK] Calibrator forward pass")
+    print("  T shape:", T.shape)
+    print("  T stats: min =", T.min().item(), ", max =", T.max().item())
+
+    assert T.shape[0] == data.x.shape[0]
+    assert torch.all(T > 0)
+
+    print("[OK] Temperature sanity check passed")
+
+    # 9) Train calibrator on val split only (post-hoc) 
+    lr = 1e-3
+    weight_decay = 5e-4
+    max_epochs = 500
+    patience = 50
+
+    optimizer = torch.optim.Adam(calibrator.parameters(), lr=lr, weight_decay=weight_decay)
+
+    best_val_loss = float("inf")
+    best_state = None
+    patience_counter = 0
+
+    for epoch in range(1, max_epochs + 1):
+        calibrator.train()
+        optimizer.zero_grad()
+
+        T = calibrator(data)  # (N,)
+        scaled_logits = data.logits / T.unsqueeze(1)  # (N, C)
+
+        # VAL-ONLY loss
+        val_loss = F.cross_entropy(scaled_logits[data.val_mask], data.y[data.val_mask])
+        val_loss.backward()
+        optimizer.step()
+
+        # Early stopping on val_loss
+        val_loss_val = float(val_loss.detach().cpu())
+
+        if val_loss_val < best_val_loss - 1e-6:
+            best_val_loss = val_loss_val
+            best_state = copy.deepcopy(calibrator.state_dict())
+            patience_counter = 0
+        else:
+            patience_counter += 1
+
+        if epoch % 10 == 0 or epoch == 1:
+            print(f"[Calib] Epoch {epoch:03d} | val NLL: {val_loss_val:.6f} | best: {best_val_loss:.6f}")
+
+        if patience_counter >= patience:
+            print(f"[Calib] Early stopping at epoch {epoch} (best val NLL: {best_val_loss:.6f})")
+            break
+
+    # load best calibrator
+    if best_state is not None:
+        calibrator.load_state_dict(best_state)
+        print("[OK] Loaded best calibrator state")
+
+
+    # 10) Evaluate on test 
+    calibrator.eval()
+    with torch.no_grad():
+        T = calibrator(data)  # (N,)
+        scaled_logits = data.logits / T.unsqueeze(1)
+        probs_cal = probs_from_logits_torch(scaled_logits)
+        probs_uncal = probs_from_logits_torch(data.logits)
+
+    # Select test subset
+    test_idx = data.test_mask
+    labels_test = data.y[test_idx]
+    probs_uncal_test = probs_uncal[test_idx]
+    probs_cal_test = probs_cal[test_idx]
+
+    num_classes = data.logits.shape[1]
+
+    # NLL/Brier (torch)
+    nll_uncal = nll_torch(probs_uncal_test, labels_test)
+    nll_cal = nll_torch(probs_cal_test, labels_test)
+
+    brier_uncal = brier_torch(probs_uncal_test, labels_test, num_classes)
+    brier_cal = brier_torch(probs_cal_test, labels_test, num_classes)
+
+    # ECE (numpy)
+    ece_uncal = ece_numpy(probs_uncal_test.cpu().numpy(), labels_test.cpu().numpy(), n_bins=10)
+    ece_cal = ece_numpy(probs_cal_test.cpu().numpy(), labels_test.cpu().numpy(), n_bins=10)
+
+    print("\n===== TEST METRICS =====")
+    print(f"Uncalibrated: NLL={nll_uncal:.6f} | Brier={brier_uncal:.6f} | ECE={ece_uncal:.6f}")
+    print(f"GoG-Calibr. : NLL={nll_cal:.6f} | Brier={brier_cal:.6f} | ECE={ece_cal:.6f}")
+    print("========================\n")
+
+    with torch.no_grad():
+        T_test = T[data.test_mask]
+    print("[INFO] T_test stats:", float(T_test.min()), float(T_test.max()), float(T_test.mean()))
+
+
+if __name__ == "__main__":
+    main()

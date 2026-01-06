@@ -379,6 +379,16 @@ def main():
         # Early stopping on val_loss
         val_loss_val = float(val_loss.detach().cpu())
 
+        # Compute current VAL ECE (for monitoring; not used for optimization)
+        with torch.no_grad():
+            probs_val_cal = probs_from_logits_torch(scaled_logits[data.val_mask])
+            labels_val_now = data.y[data.val_mask]
+            val_ece_cal = ece_numpy(
+                probs_val_cal.detach().cpu().numpy(),
+                labels_val_now.detach().cpu().numpy(),
+                n_bins=int(cfg["ece_n_bins"])
+            )
+
         if val_loss_val < best_val_loss - 1e-6:
             best_val_loss = val_loss_val
             best_state = copy.deepcopy(calibrator.state_dict())
@@ -387,7 +397,10 @@ def main():
             patience_counter += 1
 
         if epoch % 10 == 0 or epoch == 1:
-            print(f"[Calib] Epoch {epoch:03d} | val NLL: {val_loss_val:.6f} | best: {best_val_loss:.6f}")
+            print(
+                f"[Calib] Epoch {epoch:03d} | val NLL: {val_loss_val:.6f} | "
+                f"val ECE: {val_ece_cal:.6f} | best NLL: {best_val_loss:.6f}"
+            )
 
         if patience_counter >= patience:
             print(f"[Calib] Early stopping at epoch {epoch} (best val NLL: {best_val_loss:.6f})")

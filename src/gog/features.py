@@ -37,8 +37,6 @@ def build_gog_node_features(
     X = np.concatenate([topk_p, conf, ent, mar], axis=1)
     return X
 
-import numpy as np
-
 def build_gog_node_features_v2(
     probs: np.ndarray,
     edge_index: np.ndarray,
@@ -79,8 +77,19 @@ def build_gog_node_features_v2(
     if use_edge_weight:
         if edge_weight is None:
             raise ValueError("[ERROR] use_edge_weight=True but edge_weight is None")
+
+        # Start from raw similarities
         w = edge_weight.astype(np.float32)
+
+        # Cosine similarities can be negative; clamp to keep weights nonnegative
+        w = np.maximum(w, 0.0)
+
+        # Row-normalize outgoing weights so that for each node i, sum_{j in N(i)} w_ij = 1
+        w_sum = np.zeros(N, dtype=np.float32)
+        np.add.at(w_sum, src, w)
+        w = w / (w_sum[src] + 1e-12)
     else:
+        # Uniform neighbor weighting
         w = np.ones_like(src, dtype=np.float32)
 
     # sums over neighbors

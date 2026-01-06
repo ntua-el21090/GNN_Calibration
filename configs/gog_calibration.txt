@@ -4,14 +4,14 @@
 
   "dataset_name": "PROTEINS",
   "model_name": "gin",
-  "seed": 42,
+  "seed": 1,
   "device": "cpu",
 
   "gog_k": 10,
   "gog_topk_probs": 2,
 
   "feature_version": 2,
-  "neighbor_use_edge_weight": false,
+  "neighbor_use_edge_weight": true,
 
   "ece_n_bins": 10,
   "moving_avg_window_size": 20,

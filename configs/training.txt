@@ -10,5 +10,5 @@
     "max_epochs": 300,
     "early_stopping_patience": 100,
     "device": "cpu",
-    "seed": 42
+    "seed": 2
 }

@@ -17,6 +17,7 @@ def knn_cosine_graph(embeddings: np.ndarray, k: int):
 
     x = normalize_rows(embeddings)
     sim = x @ x.T              # cosine similarity
+    sim = np.maximum(sim, 0.0) # keep only nonnegative similarities
     np.fill_diagonal(sim, -np.inf)  # remove self-loops
 
     src, dst, w = [], [], []
@@ -26,17 +27,34 @@ def knn_cosine_graph(embeddings: np.ndarray, k: int):
         for j in nn_idx:
             src.append(i)
             dst.append(j)
-            w.append(sim[i, j])
+            w.append(float(sim[i, j]))
 
     edge_index = np.stack([np.array(src), np.array(dst)], axis=0)
-    edge_weight = np.array(w)
+    edge_weight = np.array(w, dtype=np.float32)
 
     return edge_index, edge_weight
 
 
-def make_undirected(edge_index, edge_weight):
+def make_undirected(edge_index, edge_weight, normalize: bool = True):
+    """
+    Make graph undirected by adding reverse edges.
+    Optionally row-normalize outgoing edge weights so that
+    sum_j w_ij = 1 for each source node i.
+    """
     src, dst = edge_index
     src_ud = np.concatenate([src, dst])
     dst_ud = np.concatenate([dst, src])
-    w_ud = np.concatenate([edge_weight, edge_weight])
-    return np.stack([src_ud, dst_ud], axis=0), w_ud
+    w_ud = np.concatenate([edge_weight, edge_weight]).astype(np.float32)
+
+    edge_index_ud = np.stack([src_ud, dst_ud], axis=0)
+
+    if not normalize:
+        return edge_index_ud, w_ud
+
+    # Row-normalize weights
+    N = int(edge_index_ud.max()) + 1
+    w_sum = np.zeros(N, dtype=np.float32)
+    np.add.at(w_sum, src_ud, w_ud)
+    w_ud = w_ud / (w_sum[src_ud] + 1e-12)
+
+    return edge_index_ud, w_ud

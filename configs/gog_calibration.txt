@@ -1,5 +1,5 @@
 {
-  "experiment_id": "exp_241225_1400",
+  "experiment_id": "exp_050126_2206",
   "root_dir": "/Users/Aggeliki/Documents/GitHub/GNN_Calibration",
 
   "dataset_name": "PROTEINS",
@@ -26,5 +26,7 @@
   "calibrator_lr": 0.001,
   "calibrator_weight_decay": 0.0005,
   "calibrator_max_epochs": 500,
-  "calibrator_patience": 50
+  "calibrator_patience": 50,
+
+  "lambda_T": 0.01
 }

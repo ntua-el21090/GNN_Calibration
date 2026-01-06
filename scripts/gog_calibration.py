@@ -358,6 +358,9 @@ def main():
     max_epochs = int(cfg["calibrator_max_epochs"])
     patience = int(cfg["calibrator_patience"])
 
+    # Temperature regularization strength (required key in config)
+    lambda_T = float(cfg["lambda_T"])
+
     optimizer = torch.optim.Adam(calibrator.parameters(), lr=lr, weight_decay=weight_decay)
 
     best_val_loss = float("inf")
@@ -371,13 +374,22 @@ def main():
         T = calibrator(data)  # (N,)
         scaled_logits = data.logits / T.unsqueeze(1)  # (N, C)
 
-        # VAL-ONLY loss
-        val_loss = F.cross_entropy(scaled_logits[data.val_mask], data.y[data.val_mask])
-        val_loss.backward()
+        # VAL-ONLY loss (NLL / cross-entropy)
+        ce_loss = F.cross_entropy(scaled_logits[data.val_mask], data.y[data.val_mask])
+
+        # Temperature regularization: discourage unnecessary deviation from T=1
+        if lambda_T > 0.0:
+            T_val = T[data.val_mask]
+            reg_T = ((T_val - 1.0) ** 2).mean()
+        else:
+            reg_T = torch.tensor(0.0, device=ce_loss.device)
+
+        loss = ce_loss + lambda_T * reg_T
+        loss.backward()
         optimizer.step()
 
-        # Early stopping on val_loss
-        val_loss_val = float(val_loss.detach().cpu())
+        # Early stopping on NLL (ce_loss)
+        val_loss_val = float(ce_loss.detach().cpu())
 
         # Compute current VAL ECE (for monitoring; not used for optimization)
         with torch.no_grad():
@@ -397,10 +409,16 @@ def main():
             patience_counter += 1
 
         if epoch % 10 == 0 or epoch == 1:
-            print(
-                f"[Calib] Epoch {epoch:03d} | val NLL: {val_loss_val:.6f} | "
-                f"val ECE: {val_ece_cal:.6f} | best NLL: {best_val_loss:.6f}"
-            )
+            if lambda_T > 0.0:
+                print(
+                    f"[Calib] Epoch {epoch:03d} | val NLL: {val_loss_val:.6f} | "
+                    f"val ECE: {val_ece_cal:.6f} | reg_T: {reg_T.item():.6f} | best NLL: {best_val_loss:.6f}"
+                )
+            else:
+                print(
+                    f"[Calib] Epoch {epoch:03d} | val NLL: {val_loss_val:.6f} | "
+                    f"val ECE: {val_ece_cal:.6f} | best NLL: {best_val_loss:.6f}"
+                )
 
         if patience_counter >= patience:
             print(f"[Calib] Early stopping at epoch {epoch} (best val NLL: {best_val_loss:.6f})")

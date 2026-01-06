@@ -1,6 +1,6 @@
 {
-    "dataset_name": "PROTEINS",
-    "model_name": "gin",
+    "dataset_name": "MUTAG",
+    "model_name": "graphsage",
     "hidden_channels": 64,
     "num_layers": 3,
     "dropout": 0.5,
@@ -10,5 +10,5 @@
     "max_epochs": 300,
     "early_stopping_patience": 100,
     "device": "cpu",
-    "seed": 2
+    "seed": 0
 }

@@ -36,8 +36,13 @@ def log_gog_results(
     ece: float,
     k: int,
     seed: int,
+    split_aware: bool,
+    lambda_T: float,
+    neighbor_use_edge_weight: bool,
+    calibrator_gnn_type: str,
 ):
-    monitoring_dir = os.path.join(root_dir, "monitoring")
+    # Store logs under: monitoring/<GNN_TYPE>/<DATASET>/gog_calibration_logs.csv
+    monitoring_dir = os.path.join(root_dir, "monitoring", gnn_type.upper(), dataset.upper())
     os.makedirs(monitoring_dir, exist_ok=True)
 
     csv_path = os.path.join(monitoring_dir, "gog_calibration_logs.csv")
@@ -57,6 +62,10 @@ def log_gog_results(
                 "ece",
                 "k",
                 "seed",
+                "split_aware",
+                "lambda_T",
+                "neighbor_use_edge_weight",
+                "calibrator_gnn_type",
                 "timestamp",
             ])
 
@@ -70,6 +79,10 @@ def log_gog_results(
             f"{ece:.6f}",
             k,
             seed,
+            int(bool(split_aware)),
+            f"{float(lambda_T):.6f}",
+            int(bool(neighbor_use_edge_weight)),
+            str(calibrator_gnn_type),
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         ])
 
@@ -134,6 +147,40 @@ def ece_numpy(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10) -> float:
             ece += (in_bin.sum() / N) * abs(acc_bin - conf_bin)
     return float(ece)
 
+
+# --- Split-aware helper: knn_cross_cosine_edges ---
+def knn_cross_cosine_edges(query: np.ndarray, ref: np.ndarray, k: int):
+    """
+    Directed edges from ref -> query (messages ref -> query).
+    query: (Nq, D) (e.g., test)
+    ref:   (Nr, D) (e.g., train+val)
+    Returns:
+      edge_index_local: (2, Nq*k) with src in [0, Nr), dst in [0, Nq)
+      edge_weight: (Nq*k,) cosine similarity clipped to [0,1]
+    """
+    if k <= 0:
+        raise ValueError("k must be > 0")
+
+    q = query / (np.linalg.norm(query, axis=1, keepdims=True) + 1e-12)
+    r = ref / (np.linalg.norm(ref, axis=1, keepdims=True) + 1e-12)
+
+    sims = r @ q.T  # (Nr, Nq)
+    Nr, Nq = sims.shape
+    k_eff = min(k, Nr)
+
+    topk_idx = np.argpartition(-sims, kth=k_eff - 1, axis=0)[:k_eff, :]  # (k_eff, Nq)
+    topk_sims = np.take_along_axis(sims, topk_idx, axis=0)
+    order = np.argsort(-topk_sims, axis=0)
+    topk_idx = np.take_along_axis(topk_idx, order, axis=0)
+    topk_sims = np.take_along_axis(topk_sims, order, axis=0)
+
+    src = topk_idx.reshape(-1)                 # ref indices
+    dst = np.repeat(np.arange(Nq), k_eff)      # query indices
+    w = np.clip(topk_sims.reshape(-1), 0.0, 1.0).astype(np.float32)
+
+    edge_index = np.stack([src, dst], axis=0).astype(np.int64)
+    return edge_index, w
+
 class TemperatureScaler(nn.Module):
     def __init__(self, init_T: float = 1.0):
         super().__init__()
@@ -174,7 +221,7 @@ def main():
     with open(CONFIG_PATH, "r") as f:
         cfg = json.load(f)
 
-    for k in ["experiment_id", "root_dir"]:
+    for k in ["experiment_id", "root_dir", "split_aware", "lambda_T"]:
         if k not in cfg:
             raise KeyError(f"[ERROR] Missing required key in gog_calibration config: '{k}'")
 
@@ -182,12 +229,17 @@ def main():
     root_dir = cfg["root_dir"]
 
     # 1) Locate npz
-    exp_dir = get_experiment_dir(root_dir, experiment_id)
+    dataset_name = str(cfg["dataset_name"])
+    gnn_type = str(cfg["model_name"])
+    exp_dir = get_experiment_dir(
+        root_dir,
+        experiment_id,
+        dataset_name=dataset_name,
+        model_name=gnn_type,
+    )
     npz_path = find_npz_in_experiment_dir(exp_dir)
     # infer dataset & gnn_type from filename
     # e.g. outputs_PROTEINS_gin.npz
-    dataset_name = str(cfg["dataset_name"])
-    gnn_type = str(cfg["model_name"])
     seed = int(cfg["seed"])
     device = torch.device(str(cfg["device"]))
     print(f"[OK] Found outputs: {npz_path}")
@@ -226,10 +278,47 @@ def main():
     print("[OK] Masks sanity check passed")
 
     # 5) Build GoG edges
-    gog_k = int(cfg["gog_k"])  
+    gog_k = int(cfg["gog_k"])
+    split_aware = bool(cfg["split_aware"])
 
-    edge_index, edge_weight = knn_cosine_graph(merged["embeddings"], k=gog_k)
-    edge_index, edge_weight = make_undirected(edge_index, edge_weight)
+    idx_trainval = np.where(train_mask | val_mask)[0]
+    idx_test = np.where(test_mask)[0]
+
+    if split_aware:
+        # (a) train/val-only subgraph (local ids 0..N_tv-1)
+        emb_tv = merged["embeddings"][idx_trainval]
+        edge_index_tv, edge_weight_tv = knn_cosine_graph(emb_tv, k=gog_k)
+        edge_index_tv, edge_weight_tv = make_undirected(edge_index_tv, edge_weight_tv)
+
+        # map train/val edges to GLOBAL ids for inference graph
+        edge_index_tv_global = np.stack([
+            idx_trainval[edge_index_tv[0]],
+            idx_trainval[edge_index_tv[1]],
+        ], axis=0).astype(np.int64)
+        edge_weight_tv_global = edge_weight_tv.astype(np.float32)
+
+        # (b) directed edges train/val -> test (no leakage test -> train/val)
+        emb_test = merged["embeddings"][idx_test]
+        edge_index_cross_local, edge_weight_cross = knn_cross_cosine_edges(
+            query=emb_test,   # test
+            ref=emb_tv,       # train+val
+            k=gog_k
+        )
+
+        src_global = idx_trainval[edge_index_cross_local[0]]
+        dst_global = idx_test[edge_index_cross_local[1]]
+        edge_index_cross_global = np.stack([src_global, dst_global], axis=0).astype(np.int64)
+
+        # inference graph edges: tv<->tv (undirected) + tv->test (directed)
+        edge_index = np.concatenate([edge_index_tv_global, edge_index_cross_global], axis=1)
+        edge_weight = np.concatenate([edge_weight_tv_global, edge_weight_cross.astype(np.float32)], axis=0)
+
+        print("[INFO] Split-aware GoG enabled")
+        print(f"[INFO]   train/val nodes: {len(idx_trainval)} | test nodes: {len(idx_test)}")
+        print(f"[INFO]   train/val edges (undirected): {edge_index_tv_global.shape[1]} | cross edges (tv->test): {edge_index_cross_global.shape[1]}")
+    else:
+        edge_index, edge_weight = knn_cosine_graph(merged["embeddings"], k=gog_k)
+        edge_index, edge_weight = make_undirected(edge_index, edge_weight)
 
     print("[OK] GoG edges built")
     print("  edge_index shape:", edge_index.shape)
@@ -251,6 +340,8 @@ def main():
     topk_probs = int(cfg["gog_topk_probs"])
     feature_version = int(cfg["feature_version"])
     neighbor_use_edge_weight = bool(cfg["neighbor_use_edge_weight"])
+    lambda_T = float(cfg["lambda_T"])
+    calibrator_gnn_type = str(cfg["calibrator_gnn_type"])
 
     if feature_version == 1:
         X = build_gog_node_features(
@@ -331,6 +422,30 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     data = data.to(device)
 
+    # Split-aware: train calibrator on train+val-only graph to prevent test leakage
+    if split_aware:
+        idx_tv_torch = torch.tensor(idx_trainval, dtype=torch.long, device=device)
+
+        data_train = Data(
+            x=data.x[idx_tv_torch],
+            edge_index=torch.tensor(edge_index_tv, dtype=torch.long, device=device),  # local tv ids
+            edge_weight=torch.tensor(edge_weight_tv, dtype=torch.float, device=device),
+        )
+
+        train_mask_tv = torch.tensor(train_mask[idx_trainval], dtype=torch.bool, device=device)
+        val_mask_tv = torch.tensor(val_mask[idx_trainval], dtype=torch.bool, device=device)
+        test_mask_tv = torch.zeros(idx_tv_torch.numel(), dtype=torch.bool, device=device)
+
+        data_train.train_mask = train_mask_tv
+        data_train.val_mask = val_mask_tv
+        data_train.test_mask = test_mask_tv
+        data_train.y = data.y[idx_tv_torch]
+        data_train.logits = data.logits[idx_tv_torch]
+
+        data_for_train = data_train
+    else:
+        data_for_train = data
+
     calibrator = GoGTemperatureGNN(
         in_dim=data.x.shape[1],
         hidden_dim=int(cfg["calibrator_hidden_dim"]),
@@ -341,13 +456,13 @@ def main():
 
     # Forward sanity check
     with torch.no_grad():
-        T = calibrator(data)
+        T = calibrator(data_for_train)
 
     print("[OK] Calibrator forward pass")
     print("  T shape:", T.shape)
     print("  T stats: min =", T.min().item(), ", max =", T.max().item())
 
-    assert T.shape[0] == data.x.shape[0]
+    assert T.shape[0] == data_for_train.x.shape[0]
     assert torch.all(T > 0)
 
     print("[OK] Temperature sanity check passed")
@@ -357,9 +472,6 @@ def main():
     weight_decay = float(cfg["calibrator_weight_decay"])
     max_epochs = int(cfg["calibrator_max_epochs"])
     patience = int(cfg["calibrator_patience"])
-
-    # Temperature regularization strength (required key in config)
-    lambda_T = float(cfg["lambda_T"])
 
     optimizer = torch.optim.Adam(calibrator.parameters(), lr=lr, weight_decay=weight_decay)
 
@@ -371,30 +483,25 @@ def main():
         calibrator.train()
         optimizer.zero_grad()
 
-        T = calibrator(data)  # (N,)
-        scaled_logits = data.logits / T.unsqueeze(1)  # (N, C)
+        T = calibrator(data_for_train)  # (N,)
+        scaled_logits = data_for_train.logits / T.unsqueeze(1)  # (N, C)
 
         # VAL-ONLY loss (NLL / cross-entropy)
-        ce_loss = F.cross_entropy(scaled_logits[data.val_mask], data.y[data.val_mask])
-
-        # Temperature regularization: discourage unnecessary deviation from T=1
-        if lambda_T > 0.0:
-            T_val = T[data.val_mask]
-            reg_T = ((T_val - 1.0) ** 2).mean()
-        else:
-            reg_T = torch.tensor(0.0, device=ce_loss.device)
-
-        loss = ce_loss + lambda_T * reg_T
-        loss.backward()
+        ce_loss = F.cross_entropy(
+            scaled_logits[data_for_train.val_mask],
+            data_for_train.y[data_for_train.val_mask]
+        )
+        val_loss = ce_loss
+        val_loss.backward()
         optimizer.step()
 
-        # Early stopping on NLL (ce_loss)
-        val_loss_val = float(ce_loss.detach().cpu())
+        # Early stopping on val_loss
+        val_loss_val = float(val_loss.detach().cpu())
 
         # Compute current VAL ECE (for monitoring; not used for optimization)
         with torch.no_grad():
-            probs_val_cal = probs_from_logits_torch(scaled_logits[data.val_mask])
-            labels_val_now = data.y[data.val_mask]
+            probs_val_cal = probs_from_logits_torch(scaled_logits[data_for_train.val_mask])
+            labels_val_now = data_for_train.y[data_for_train.val_mask]
             val_ece_cal = ece_numpy(
                 probs_val_cal.detach().cpu().numpy(),
                 labels_val_now.detach().cpu().numpy(),
@@ -409,16 +516,10 @@ def main():
             patience_counter += 1
 
         if epoch % 10 == 0 or epoch == 1:
-            if lambda_T > 0.0:
-                print(
-                    f"[Calib] Epoch {epoch:03d} | val NLL: {val_loss_val:.6f} | "
-                    f"val ECE: {val_ece_cal:.6f} | reg_T: {reg_T.item():.6f} | best NLL: {best_val_loss:.6f}"
-                )
-            else:
-                print(
-                    f"[Calib] Epoch {epoch:03d} | val NLL: {val_loss_val:.6f} | "
-                    f"val ECE: {val_ece_cal:.6f} | best NLL: {best_val_loss:.6f}"
-                )
+            print(
+                f"[Calib] Epoch {epoch:03d} | val NLL: {val_loss_val:.6f} | "
+                f"val ECE: {val_ece_cal:.6f} | best NLL: {best_val_loss:.6f}"
+            )
 
         if patience_counter >= patience:
             print(f"[Calib] Early stopping at epoch {epoch} (best val NLL: {best_val_loss:.6f})")
@@ -431,11 +532,14 @@ def main():
 
     # make plots
 
+    # Store outputs under: training_outputs/<GNN_TYPE>/<DATASET>/<EXPERIMENT_ID>/gog_calibration
     plots_dir = os.path.join(
         root_dir,
         "training_outputs",
+        gnn_type.upper(),
+        dataset_name.upper(),
         experiment_id,
-        "gog_calibration"
+        "gog_calibration",
     )
     os.makedirs(plots_dir, exist_ok=True)
 
@@ -541,6 +645,10 @@ def main():
         ece=ece_uncal,
         k=gog_k,
         seed=seed,
+        split_aware=split_aware,
+        lambda_T=lambda_T,
+        neighbor_use_edge_weight=neighbor_use_edge_weight,
+        calibrator_gnn_type=calibrator_gnn_type,
     )
 
     log_gog_results(
@@ -554,6 +662,10 @@ def main():
         ece=ece_ts,
         k=gog_k,
         seed=seed,
+        split_aware=split_aware,
+        lambda_T=lambda_T,
+        neighbor_use_edge_weight=neighbor_use_edge_weight,
+        calibrator_gnn_type=calibrator_gnn_type,
     )
 
     log_gog_results(
@@ -567,9 +679,13 @@ def main():
         ece=ece_cal,
         k=gog_k,
         seed=seed,
+        split_aware=split_aware,
+        lambda_T=lambda_T,
+        neighbor_use_edge_weight=neighbor_use_edge_weight,
+        calibrator_gnn_type=calibrator_gnn_type,
     )
 
-    print("[OK] Results logged to monitoring/gog_calibration_logs.csv")
+    print(f"[OK] Results logged to monitoring/{gnn_type.upper()}/{dataset_name.upper()}/gog_calibration_logs.csv")
 
     with torch.no_grad():
         T_test = T[data.test_mask]

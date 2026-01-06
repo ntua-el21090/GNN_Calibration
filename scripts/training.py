@@ -327,14 +327,21 @@ def main(config):
     log_path = os.path.join(monitoring_dir, "training_logs.csv")
 
     # Training outputs directory for this experiment
+    dataset_name = config["dataset_name"]
+    model_name = config["model_name"]
     outputs_root_dir = os.path.join(root_dir, "training_outputs")
-    experiment_output_dir = os.path.join(outputs_root_dir, experiment_id)
+    experiment_output_dir = os.path.join(
+        root_dir,
+        outputs_root_dir,
+        str(model_name).upper(),
+        str(dataset_name).upper(),
+        str(experiment_id),
+    )
     os.makedirs(experiment_output_dir, exist_ok=True)
 
 
     device = torch.device(config["device"])
     # load dataset
-    dataset_name = config["dataset_name"]
     dataset = load_tu_dataset(dataset_name)
     print(f"Loaded dataset {dataset_name} with {len(dataset)} graphs.")
 

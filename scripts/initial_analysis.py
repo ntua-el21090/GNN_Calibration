@@ -15,7 +15,7 @@ with open(CONFIG_PATH, "r") as f:
     ANALYSIS_CONFIG = json.load(f)
 
 # Validate required keys
-required_keys = ["experiment_id", "root_dir", "n_bins"]
+required_keys = ["experiment_id", "root_dir", "n_bins", "dataset_name", "gnn_type"]
 for key in required_keys:
     if key not in ANALYSIS_CONFIG:
         raise KeyError(f"[ERROR] Missing required key in analysis config: '{key}'")
@@ -142,13 +142,28 @@ def run_full_analysis():
     root_dir = ANALYSIS_CONFIG["root_dir"]
     n_bins = ANALYSIS_CONFIG["n_bins"]
 
-    monitoring_dir = os.path.join(root_dir, "monitoring")
+    monitoring_dir = os.path.join(
+        root_dir,
+        "monitoring",
+        ANALYSIS_CONFIG["gnn_type"].upper(),
+        ANALYSIS_CONFIG["dataset_name"].upper(),
+    )
     os.makedirs(monitoring_dir, exist_ok=True)
+
     log_path = os.path.join(monitoring_dir, "initial_analysis_logs.csv")
 
-    exp_dir = os.path.join(root_dir, "training_outputs", experiment_id)
+    exp_dir = os.path.join(
+        root_dir,
+        "training_outputs",
+        ANALYSIS_CONFIG["gnn_type"].upper(),
+        ANALYSIS_CONFIG["dataset_name"].upper(),
+        experiment_id,
+    )
+
     if not os.path.isdir(exp_dir):
-        raise FileNotFoundError(f"Experiment directory not found: {exp_dir}")
+        raise FileNotFoundError(
+            f"Experiment directory not found: {exp_dir}"
+        )
 
     npz_files = [f for f in os.listdir(exp_dir) if f.endswith(".npz")]
     if not npz_files:
@@ -167,11 +182,9 @@ def run_full_analysis():
         nll_val = nll(test_probs, test_labels)
         brier_val = brier(test_probs, test_labels, num_classes)
 
-        # Extract dataset and gnn_type from filename
         base_name = os.path.splitext(fname)[0]
-        parts = base_name.split("_")
-        dataset = parts[1] if len(parts) > 1 else "unknown"
-        gnn_type = parts[2] if len(parts) > 2 else "unknown"
+        dataset = ANALYSIS_CONFIG["dataset_name"]
+        gnn_type = ANALYSIS_CONFIG["gnn_type"]
 
         log_row = {
             "experiment_id": experiment_id,

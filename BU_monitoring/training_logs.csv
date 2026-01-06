@@ -1,0 +1,4 @@
+experiment_id,dataset_name,gnn_type,max_epochs,patience,loss,accuracy,hidden_layers,num_layers,dropout,batch_size,lr,weight_decay,seed
+exp_050126_2206,PROTEINS,gin,300,100,0.6020490160972014,0.7668161434977578,64,3,0.5,64,0.001,0.0005,0
+exp_050126_2228,PROTEINS,gin,300,100,0.6122530872511757,0.6905829596412556,64,3,0.5,64,0.001,0.0005,1
+exp_050126_2245,PROTEINS,gin,300,100,0.6007178369658945,0.7219730941704036,64,3,0.5,64,0.001,0.0005,2

@@ -1,10 +1,10 @@
 {
-  "experiment_id": "exp_050126_2206",
+  "experiment_id": "exp_060126_1813",
   "root_dir": "/Users/Aggeliki/Documents/GitHub/GNN_Calibration",
 
   "dataset_name": "PROTEINS",
-  "model_name": "gin",
-  "seed": 1,
+  "model_name": "gcn",
+  "seed": 2,
   "device": "cpu",
 
   "gog_k": 10,
@@ -28,5 +28,6 @@
   "calibrator_max_epochs": 500,
   "calibrator_patience": 50,
 
-  "lambda_T": 0.01
+  "lambda_T": 0.01,
+  "split_aware": false
 }

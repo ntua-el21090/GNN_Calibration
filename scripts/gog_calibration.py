@@ -35,8 +35,8 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, PROJECT_ROOT)
 
 from src.calibrators.gog_temperature_gnn import GoGTemperatureGNN
-from src.gog.knn import knn_cosine_graph, make_undirected, mutual_knn
-from src.gog.features import build_gog_node_features, build_gog_node_features_v2
+from src.gog.knn import knn_cosine_graph, knn_hybrid_cosine_graph, knn_cross_hybrid_edges, make_undirected, mutual_knn
+from src.gog.features import build_gog_node_features, build_gog_node_features_v2, build_gog_node_features_gats
 from src.io.experiment_io import (
     get_experiment_dir,
     find_npz_in_experiment_dir,
@@ -314,6 +314,10 @@ def main():
     # 5) Build GoG edges
     gog_k = int(cfg["gog_k"])
     split_aware = bool(cfg["split_aware"])
+    gog_graph_mode = str(cfg.get("gog_graph_mode", "hybrid")).lower()  # "embedding" | "hybrid"
+    gog_sim_alpha = float(cfg.get("gog_sim_alpha", 0.5))
+    gog_sim_prob_topk = cfg.get("gog_sim_prob_topk", 10)
+    gog_sim_threshold = float(cfg.get("gog_sim_threshold", 0.0))
 
     idx_trainval = np.where(train_mask | val_mask)[0]
     idx_test = np.where(test_mask)[0]
@@ -321,11 +325,26 @@ def main():
     if split_aware:
         # (a) train/val-only subgraph (local ids 0..N_tv-1)
         emb_tv = merged["embeddings"][idx_trainval]
-        edge_index_tv, edge_weight_tv = knn_cosine_graph(emb_tv, k=gog_k)
+        probs_tv = merged["probs"][idx_trainval]
+
+        if gog_graph_mode == "embedding":
+            edge_index_tv, edge_weight_tv = knn_cosine_graph(emb_tv, k=gog_k)
+        elif gog_graph_mode == "hybrid":
+            edge_index_tv, edge_weight_tv = knn_hybrid_cosine_graph(
+                emb_tv,
+                probs_tv,
+                k=gog_k,
+                alpha=gog_sim_alpha,
+                prob_topk=gog_sim_prob_topk,
+                sim_threshold=gog_sim_threshold,
+            )
+        else:
+            raise ValueError(f"[ERROR] Unknown gog_graph_mode={gog_graph_mode}. Use 'embedding' or 'hybrid'.")
+
         if cfg["use_mutual_knn"]:
             edge_index_tv, edge_weight_tv = mutual_knn(edge_index_tv, edge_weight_tv)
 
-            # make undirected
+        # make undirected
         edge_index_tv, edge_weight_tv = make_undirected(edge_index_tv, edge_weight_tv, normalize=False)
 
         # map train/val edges to GLOBAL ids for inference graph
@@ -337,11 +356,25 @@ def main():
 
         # (b) directed edges train/val -> test (no leakage test -> train/val)
         emb_test = merged["embeddings"][idx_test]
-        edge_index_cross_local, edge_weight_cross = knn_cross_cosine_edges(
-            query=emb_test,   # test
-            ref=emb_tv,       # train+val
-            k=gog_k
-        )
+        probs_test = merged["probs"][idx_test]
+
+        if gog_graph_mode == "embedding":
+            edge_index_cross_local, edge_weight_cross = knn_cross_cosine_edges(
+                query=emb_test,   # test
+                ref=emb_tv,       # train+val
+                k=gog_k
+            )
+        else:
+            edge_index_cross_local, edge_weight_cross = knn_cross_hybrid_edges(
+                query_embeddings=emb_test,
+                ref_embeddings=emb_tv,
+                query_probs=probs_test,
+                ref_probs=probs_tv,
+                k=gog_k,
+                alpha=gog_sim_alpha,
+                prob_topk=gog_sim_prob_topk,
+                sim_threshold=gog_sim_threshold,
+            )
 
         src_global = idx_trainval[edge_index_cross_local[0]]
         dst_global = idx_test[edge_index_cross_local[1]]
@@ -355,7 +388,19 @@ def main():
         print(f"[INFO]   train/val nodes: {len(idx_trainval)} | test nodes: {len(idx_test)}")
         print(f"[INFO]   train/val edges (undirected): {edge_index_tv_global.shape[1]} | cross edges (tv->test): {edge_index_cross_global.shape[1]}")
     else:
-        edge_index, edge_weight = knn_cosine_graph(merged["embeddings"], k=gog_k)
+        if gog_graph_mode == "embedding":
+            edge_index, edge_weight = knn_cosine_graph(merged["embeddings"], k=gog_k)
+        elif gog_graph_mode == "hybrid":
+            edge_index, edge_weight = knn_hybrid_cosine_graph(
+                merged["embeddings"],
+                merged["probs"],
+                k=gog_k,
+                alpha=gog_sim_alpha,
+                prob_topk=gog_sim_prob_topk,
+                sim_threshold=gog_sim_threshold,
+            )
+        else:
+            raise ValueError(f"[ERROR] Unknown gog_graph_mode={gog_graph_mode}. Use 'embedding' or 'hybrid'.")
 
         if cfg["use_mutual_knn"]:
             edge_index, edge_weight = mutual_knn(edge_index, edge_weight)
@@ -377,6 +422,35 @@ def main():
     avg_degree = num_edges / num_nodes
     print(f"[INFO] GoG avg degree ≈ {avg_degree:.2f}")
 
+    # ---- Distance-to-(train+val) features (GATS-style factor) ----
+    tv_mask_global = (train_mask | val_mask)
+    sim_max_tv = np.zeros(num_nodes, dtype=np.float32)
+    sim_sum_tv = np.zeros(num_nodes, dtype=np.float32)
+    sim_cnt_tv = np.zeros(num_nodes, dtype=np.float32)
+
+    def _accumulate(dst_idx: np.ndarray, w: np.ndarray):
+        if dst_idx.size == 0:
+            return
+        np.maximum.at(sim_max_tv, dst_idx, w)
+        np.add.at(sim_sum_tv, dst_idx, w)
+        np.add.at(sim_cnt_tv, dst_idx, 1.0)
+
+    if split_aware:
+        # train/val subgraph edges (global ids) contribute to train/val nodes
+        _accumulate(edge_index_tv_global[1], edge_weight_tv_global.astype(np.float32))
+        # cross edges train/val -> test contribute to test nodes
+        _accumulate(edge_index_cross_global[1], edge_weight_cross.astype(np.float32))
+    else:
+        # consider ONLY edges coming from train/val sources
+        src_all = edge_index[0]
+        dst_all = edge_index[1]
+        w_all = edge_weight.astype(np.float32)
+        mask_src_tv = tv_mask_global[src_all]
+        _accumulate(dst_all[mask_src_tv], w_all[mask_src_tv])
+
+    sim_mean_tv = sim_sum_tv / np.maximum(sim_cnt_tv, 1.0)
+    sim_to_trainval = np.stack([sim_max_tv, sim_mean_tv], axis=1)
+
     #6) Build GoG node features 
 
     topk_probs = int(cfg["gog_topk_probs"])
@@ -384,11 +458,13 @@ def main():
     neighbor_use_edge_weight = bool(cfg["neighbor_use_edge_weight"])
     lambda_T = float(cfg["lambda_T"])
     calibrator_gnn_type = str(cfg["calibrator_gnn_type"])
+    use_graph_stats = bool(cfg.get("use_graph_stats_features", True))
+    gog_topk_logits = int(cfg.get("gog_topk_logits", 2))
 
     if feature_version == 1:
         X = build_gog_node_features(
             merged["probs"],
-            topk=topk_probs
+            topk=topk_probs,
         )
     elif feature_version == 2:
         X = build_gog_node_features_v2(
@@ -396,10 +472,22 @@ def main():
             edge_index=edge_index,                 # numpy (2,E)
             topk=topk_probs,
             edge_weight=edge_weight,               # numpy (E,)
-            use_edge_weight=neighbor_use_edge_weight
+            use_edge_weight=neighbor_use_edge_weight,
+        )
+    elif feature_version == 3:
+        X = build_gog_node_features_gats(
+            probs=merged["probs"],
+            logits=merged["logits"],
+            edge_index=edge_index,
+            topk_probs=topk_probs,
+            topk_logits=gog_topk_logits,
+            edge_weight=edge_weight,
+            use_edge_weight=neighbor_use_edge_weight,
+            sim_to_trainval=sim_to_trainval,
+            graph_stats=(merged["graph_stats"] if use_graph_stats else None),
         )
     else:
-        raise ValueError(f"[ERROR] Unknown feature_version={feature_version}. Use 1 or 2.")
+        raise ValueError(f"[ERROR] Unknown feature_version={feature_version}. Use 1, 2, or 3.")
 
     print(f"[INFO] Features: version={feature_version} | use_edge_weight={neighbor_use_edge_weight}")
 
@@ -550,6 +638,31 @@ def main():
     best_state = None
     patience_counter = 0
 
+    # ---- Truly post-hoc: use ONLY validation nodes as labeled calibration data ----
+    calib_frac = float(cfg.get("calib_train_frac", 0.8))
+    calib_frac = max(0.1, min(0.9, calib_frac))
+
+    calib_idx = torch.where(data_for_train.val_mask)[0]
+    if calib_idx.numel() < 2:
+        raise ValueError("[ERROR] Need at least 2 validation nodes for post-hoc calibration split")
+
+    g = torch.Generator(device=device)
+    g.manual_seed(seed)
+    perm = calib_idx[torch.randperm(calib_idx.numel(), generator=g)]
+
+    n_calib_train = int(round(calib_frac * float(calib_idx.numel())))
+    n_calib_train = max(1, min(n_calib_train, calib_idx.numel() - 1))
+
+    calib_train_idx = perm[:n_calib_train]
+    calib_es_idx = perm[n_calib_train:]
+
+    calib_train_mask = torch.zeros_like(data_for_train.val_mask)
+    calib_es_mask = torch.zeros_like(data_for_train.val_mask)
+    calib_train_mask[calib_train_idx] = True
+    calib_es_mask[calib_es_idx] = True
+
+    print(f"[INFO] Post-hoc calibration split: calib_train={calib_train_mask.sum().item()} | calib_es={calib_es_mask.sum().item()}")
+
     for epoch in range(1, max_epochs + 1):
         calibrator.train()
         optimizer.zero_grad()
@@ -559,8 +672,8 @@ def main():
 
         # ---- TRAIN loss ----
         ce_loss = F.cross_entropy(
-            scaled_logits[data_for_train.train_mask],
-            data_for_train.y[data_for_train.train_mask]
+            scaled_logits[calib_train_mask],
+            data_for_train.y[calib_train_mask]
         )
 
         # ---- Laplacian smoothness on log(T) ----
@@ -587,14 +700,14 @@ def main():
 
         # VAL NLL for early stopping
         with torch.no_grad():
-            val_logits = scaled_logits[data_for_train.val_mask]
-            val_labels = data_for_train.y[data_for_train.val_mask]
+            val_logits = scaled_logits[calib_es_mask]
+            val_labels = data_for_train.y[calib_es_mask]
             val_loss_val = float(F.cross_entropy(val_logits, val_labels).cpu())
 
         # Compute current VAL ECE (for monitoring; not used for optimization)
         with torch.no_grad():
-            probs_val_cal = probs_from_logits_torch(scaled_logits[data_for_train.val_mask])
-            labels_val_now = data_for_train.y[data_for_train.val_mask]
+            probs_val_cal = probs_from_logits_torch(scaled_logits[calib_es_mask])
+            labels_val_now = data_for_train.y[calib_es_mask]
             val_ece_cal = ece_numpy(
                 probs_val_cal.detach().cpu().numpy(),
                 labels_val_now.detach().cpu().numpy(),

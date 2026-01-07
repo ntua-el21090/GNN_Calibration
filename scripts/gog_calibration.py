@@ -8,13 +8,34 @@ import copy
 import torch.nn as nn
 import torch.nn.functional as F
 import csv
+
 from datetime import datetime
+
+
+# Helper: reproducibility
+def set_global_seed(seed: int, deterministic: bool = True) -> None:
+    """Best-effort reproducibility across numpy/torch."""
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    if deterministic:
+        # Deterministic behavior where possible (may impact speed).
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        try:
+            torch.use_deterministic_algorithms(True)
+        except Exception:
+            # Older torch versions may not support this.
+            pass
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, PROJECT_ROOT)
 
 from src.calibrators.gog_temperature_gnn import GoGTemperatureGNN
-from src.gog.knn import knn_cosine_graph, make_undirected
+from src.gog.knn import knn_cosine_graph, make_undirected, mutual_knn
 from src.gog.features import build_gog_node_features, build_gog_node_features_v2
 from src.io.experiment_io import (
     get_experiment_dir,
@@ -228,6 +249,20 @@ def main():
     experiment_id = cfg["experiment_id"]
     root_dir = cfg["root_dir"]
 
+    # --- Reproducibility ---
+    seed = int(cfg.get("seed", 0))
+    set_global_seed(seed, deterministic=True)
+
+    # --- Device (respect config) ---
+    cfg_device = str(cfg.get("device", "cpu")).lower()
+    if cfg_device.startswith("cuda"):
+        if torch.cuda.is_available():
+            device = torch.device(cfg_device)
+        else:
+            device = torch.device("cpu")
+    else:
+        device = torch.device("cpu")
+
     # 1) Locate npz
     dataset_name = str(cfg["dataset_name"])
     gnn_type = str(cfg["model_name"])
@@ -240,8 +275,7 @@ def main():
     npz_path = find_npz_in_experiment_dir(exp_dir)
     # infer dataset & gnn_type from filename
     # e.g. outputs_PROTEINS_gin.npz
-    seed = int(cfg["seed"])
-    device = torch.device(str(cfg["device"]))
+    # seed and device are set earlier from cfg
     print(f"[OK] Found outputs: {npz_path}")
 
     # 2) Load outputs
@@ -288,7 +322,11 @@ def main():
         # (a) train/val-only subgraph (local ids 0..N_tv-1)
         emb_tv = merged["embeddings"][idx_trainval]
         edge_index_tv, edge_weight_tv = knn_cosine_graph(emb_tv, k=gog_k)
-        edge_index_tv, edge_weight_tv = make_undirected(edge_index_tv, edge_weight_tv)
+        if cfg["use_mutual_knn"]:
+            edge_index_tv, edge_weight_tv = mutual_knn(edge_index_tv, edge_weight_tv)
+
+            # make undirected
+        edge_index_tv, edge_weight_tv = make_undirected(edge_index_tv, edge_weight_tv, normalize=False)
 
         # map train/val edges to GLOBAL ids for inference graph
         edge_index_tv_global = np.stack([
@@ -318,7 +356,11 @@ def main():
         print(f"[INFO]   train/val edges (undirected): {edge_index_tv_global.shape[1]} | cross edges (tv->test): {edge_index_cross_global.shape[1]}")
     else:
         edge_index, edge_weight = knn_cosine_graph(merged["embeddings"], k=gog_k)
-        edge_index, edge_weight = make_undirected(edge_index, edge_weight)
+
+        if cfg["use_mutual_knn"]:
+            edge_index, edge_weight = mutual_knn(edge_index, edge_weight)
+
+        edge_index, edge_weight = make_undirected(edge_index, edge_weight, normalize=False)
 
     print("[OK] GoG edges built")
     print("  edge_index shape:", edge_index.shape)
@@ -373,6 +415,35 @@ def main():
 
     print("[OK] Node feature sanity check passed")
 
+    # ---- Feature normalization (fit on train+val only) ----
+    idx_norm = np.where(train_mask | val_mask)[0]
+    feat_mean = X[idx_norm].mean(axis=0, keepdims=True)
+    feat_std = X[idx_norm].std(axis=0, keepdims=True) + 1e-12
+    X = (X - feat_mean) / feat_std
+
+    # ---- Feature clipping (post z-score) ----
+    # Helps stabilize calibration by limiting extreme standardized feature values.
+    # Default is symmetric clipping; configure via config keys if present.
+    clip_value = float(cfg.get("feature_clip_value", 5.0))
+    clip_mode = str(cfg.get("feature_clip_mode", "all")).lower()  # "all" | "neighbor_only" | "none"
+
+    if clip_mode not in {"all", "neighbor_only", "none"}:
+        raise ValueError(f"[ERROR] feature_clip_mode must be one of {{'all','neighbor_only','none'}}, got: {clip_mode}")
+
+    if clip_mode == "all":
+        X = np.clip(X, -clip_value, clip_value)
+    elif clip_mode == "neighbor_only":
+        # For feature_version=2, neighbor-relative features are the last 4 dims:
+        # [neighbor_mean_conf, neighbor_mean_ent, neighbor_agreement, conf_gap]
+        if feature_version != 2:
+            raise ValueError("[ERROR] feature_clip_mode='neighbor_only' requires feature_version=2")
+        if X.shape[1] < 4:
+            raise ValueError("[ERROR] Unexpected feature dimension for neighbor_only clipping")
+        X[:, -4:] = np.clip(X[:, -4:], -clip_value, clip_value)
+    else:
+        # "none"
+        pass
+
     # 7) Build PyG Data object for GoG
 
     data = Data(
@@ -419,7 +490,7 @@ def main():
 
     # 8) Initialize calibrator GNN 
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # Use device selected from config (see above)
     data = data.to(device)
 
     # Split-aware: train calibrator on train+val-only graph to prevent test leakage
@@ -486,17 +557,39 @@ def main():
         T = calibrator(data_for_train)  # (N,)
         scaled_logits = data_for_train.logits / T.unsqueeze(1)  # (N, C)
 
-        # VAL-ONLY loss (NLL / cross-entropy)
+        # ---- TRAIN loss ----
         ce_loss = F.cross_entropy(
-            scaled_logits[data_for_train.val_mask],
-            data_for_train.y[data_for_train.val_mask]
+            scaled_logits[data_for_train.train_mask],
+            data_for_train.y[data_for_train.train_mask]
         )
-        val_loss = ce_loss
-        val_loss.backward()
+
+        # ---- Laplacian smoothness on log(T) ----
+        logT = torch.log(T + 1e-12)
+        src, dst = data_for_train.edge_index
+        w = (
+            data_for_train.edge_weight
+            if hasattr(data_for_train, "edge_weight") and data_for_train.edge_weight is not None
+            else torch.ones_like(src, dtype=logT.dtype)
+        )
+        smooth_loss = torch.mean(w * (logT[src] - logT[dst]) ** 2)
+
+        # ---- TS anchoring (log-T prior towards global TS) ----
+        lambda_ts = float(cfg["lambda_ts"])
+
+        logT = torch.log(T + 1e-12)
+        logT_ts = torch.log(torch.tensor(T_ts, device=logT.device))
+
+        ts_anchor_loss = torch.mean((logT - logT_ts) ** 2)
+
+        loss = ce_loss + lambda_T * smooth_loss + lambda_ts * ts_anchor_loss
+        loss.backward()
         optimizer.step()
 
-        # Early stopping on val_loss
-        val_loss_val = float(val_loss.detach().cpu())
+        # VAL NLL for early stopping
+        with torch.no_grad():
+            val_logits = scaled_logits[data_for_train.val_mask]
+            val_labels = data_for_train.y[data_for_train.val_mask]
+            val_loss_val = float(F.cross_entropy(val_logits, val_labels).cpu())
 
         # Compute current VAL ECE (for monitoring; not used for optimization)
         with torch.no_grad():

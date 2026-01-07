@@ -58,3 +58,23 @@ def make_undirected(edge_index, edge_weight, normalize: bool = True):
     w_ud = w_ud / (w_sum[src_ud] + 1e-12)
 
     return edge_index_ud, w_ud
+
+def mutual_knn(edge_index, edge_weight):
+    src, dst = edge_index
+    edge_map = {}
+
+    for i in range(len(edge_weight)):
+        edge_map[(int(src[i]), int(dst[i]))] = edge_weight[i]
+
+    keep_src, keep_dst, keep_w = [], [], []
+
+    for (i, j), w in edge_map.items():
+        if (j, i) in edge_map:
+            keep_src.append(i)
+            keep_dst.append(j)
+            keep_w.append(min(w, edge_map[(j, i)]))
+
+    return (
+        np.stack([np.array(keep_src), np.array(keep_dst)], axis=0),
+        np.array(keep_w, dtype=np.float32),
+    )

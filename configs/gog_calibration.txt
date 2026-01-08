@@ -1,11 +1,11 @@
 {
-  "experiment_id": "exp_060126_1813",
+  "experiment_id": "exp_0",
   "root_dir": "/Users/Aggeliki/Documents/GitHub/GNN_Calibration",
   "dataset_name": "PROTEINS",
   "model_name": "gcn",
-  "seed": 2,
+  "seed": 0,
   "device": "cpu",
-  "gog_k": 10,
+  "gog_k": 5,
   "gog_graph_mode": "hybrid",
   "gog_sim_alpha": 0.3,
   "gog_sim_prob_topk": 10,
@@ -43,6 +43,7 @@
   "split_aware": true,
   "calib_train_frac": 0.8,
   "use_js": true,
-  "agreement_mode": "drop",
-  "js_weight": 0.5
+  "agreement_mode": "downweight",
+  "js_weight": 0.5,
+  "agreement_downweight": 0.5
 }

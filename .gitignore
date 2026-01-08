@@ -1,5 +1,6 @@
 data/
 training_outputs/
+original_training_outputs/
 venv/
 
 
@@ -214,3 +215,5 @@ marimo/_lsp/
 __marimo__/
 
 sweep_logs/
+3f_sweep_logs/
+monitoring/

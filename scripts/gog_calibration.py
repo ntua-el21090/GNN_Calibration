@@ -381,10 +381,10 @@ def main():
     gog_sim_threshold = float(cfg.get("gog_sim_threshold", 0.0))
 
     # Optional calibration-aware topology tweaks (supported by src/gog/knn.py)
-    gog_use_js = bool(cfg.get("gog_use_js", False))
-    gog_js_weight = float(cfg.get("gog_js_weight", 0.5))
-    gog_agreement_mode = str(cfg.get("gog_agreement_mode", "off")).strip().lower()  # off|drop|downweight
-    gog_agreement_downweight = float(cfg.get("gog_agreement_downweight", 0.5))
+    gog_use_js = bool(cfg.get("use_js", True))
+    gog_js_weight = float(cfg.get("js_weight", 0.5))
+    gog_agreement_mode = str(cfg.get("agreement_mode", "off")).strip().lower()  # off|drop|downweight
+    gog_agreement_downweight = float(cfg.get("agreement_downweight", 0.5))
 
     idx_trainval = np.where(train_mask | val_mask)[0]
     idx_test = np.where(test_mask)[0]

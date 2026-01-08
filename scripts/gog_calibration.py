@@ -1,15 +1,25 @@
 import os
 import json
-import sys 
+import sys
+import time
+import faulthandler
 import numpy as np
 import torch
-from torch_geometric.data import Data
 import copy
 import torch.nn as nn
 import torch.nn.functional as F
 import csv
 
 from datetime import datetime
+
+# ---- Debug / startup tracing ----
+faulthandler.enable()
+_BOOT_T0 = time.perf_counter()
+print("[BOOT] gog_calibration.py starting...", flush=True)
+
+def _tlog(msg: str) -> None:
+    dt = time.perf_counter() - _BOOT_T0
+    print(f"[T+{dt:7.2f}s] {msg}", flush=True)
 
 
 # Helper: reproducibility
@@ -34,15 +44,13 @@ def set_global_seed(seed: int, deterministic: bool = True) -> None:
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src.calibrators.gog_temperature_gnn import GoGTemperatureGNN
-from src.gog.knn import knn_cosine_graph, knn_hybrid_cosine_graph, knn_cross_hybrid_edges, make_undirected, mutual_knn
-from src.gog.features import build_gog_node_features, build_gog_node_features_v2, build_gog_node_features_gats
-from src.io.experiment_io import (
-    get_experiment_dir,
-    find_npz_in_experiment_dir,
-    load_experiment_outputs,
-)
-from scripts.initial_analysis import reliability_diagram, moving_average_calibration
+# NOTE: Defer all project imports to main() so we can see if/where imports hang.
+GoGTemperatureGNN = None
+GoGGATS = None
+knn_cosine_graph = knn_hybrid_cosine_graph = knn_cross_hybrid_edges = make_undirected = mutual_knn = None
+build_gog_node_features = build_gog_node_features_v2 = build_gog_node_features_gats = None
+get_experiment_dir = find_npz_in_experiment_dir = load_experiment_outputs = None
+reliability_diagram = moving_average_calibration = None
 
 CONFIG_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "gog_calibration.txt"))
 
@@ -236,11 +244,60 @@ def fit_temperature_scaling(logits_val: torch.Tensor, labels_val: torch.Tensor, 
 
 
 def main():
+    _tlog("Entered main()")
+
+    _tlog("Importing torch_geometric.data.Data ...")
+    # Defer torch_geometric import so we can see if startup hangs before/at PyG import.
+    from torch_geometric.data import Data
+    _tlog("Imported torch_geometric.data.Data")
+
+    _tlog("Importing project modules...")
+
+    # Calibrators
+    _tlog("Import: GoGTemperatureGNN")
+    from src.calibrators.gog_temperature_gnn import GoGTemperatureGNN  # noqa: F811
+
+    _tlog("Import: GoGGATS (optional)")
+    try:
+        from src.calibrators.gats_attention_ts import GoGGATS  # noqa: F811
+    except Exception as e:
+        GoGGATS = None  # noqa: F811
+        _tlog(f"GoGGATS import failed: {type(e).__name__}: {e}")
+
+    # GoG utilities
+    _tlog("Import: knn")
+    from src.gog.knn import (  # noqa: F811
+        knn_cosine_graph,
+        knn_hybrid_cosine_graph,
+        knn_cross_hybrid_edges,
+        make_undirected,
+        mutual_knn,
+    )
+
+    _tlog("Import: features")
+    from src.gog.features import (  # noqa: F811
+        build_gog_node_features,
+        build_gog_node_features_v2,
+        build_gog_node_features_gats,
+    )
+
+    _tlog("Import: experiment_io")
+    from src.io.experiment_io import (  # noqa: F811
+        get_experiment_dir,
+        find_npz_in_experiment_dir,
+        load_experiment_outputs,
+    )
+
+    _tlog("Import: plotting utils")
+    from scripts.initial_analysis import reliability_diagram, moving_average_calibration  # noqa: F811
+
+    _tlog("Finished importing project modules")
     if not os.path.isfile(CONFIG_PATH):
         raise FileNotFoundError(f"[ERROR] Missing config file: {CONFIG_PATH}")
 
     with open(CONFIG_PATH, "r") as f:
         cfg = json.load(f)
+    _tlog(f"Loaded config from: {CONFIG_PATH}")
 
     for k in ["experiment_id", "root_dir", "split_aware", "lambda_T"]:
         if k not in cfg:
@@ -252,6 +309,7 @@ def main():
     # --- Reproducibility ---
     seed = int(cfg.get("seed", 0))
     set_global_seed(seed, deterministic=True)
+    _tlog(f"Global seed set: {seed}")
 
     # --- Device (respect config) ---
     cfg_device = str(cfg.get("device", "cpu")).lower()
@@ -277,9 +335,11 @@ def main():
     # e.g. outputs_PROTEINS_gin.npz
     # seed and device are set earlier from cfg
     print(f"[OK] Found outputs: {npz_path}")
+    _tlog("Located experiment npz")
 
     # 2) Load outputs
     train, val, test = load_experiment_outputs(npz_path)
+    _tlog("Loaded experiment outputs (train/val/test)")
     print("[OK] Loaded splits:", { "train": len(train["labels"]), "val": len(val["labels"]), "test": len(test["labels"]) })
 
     # 3) Sanity check keys (must have these for GoG)
@@ -311,6 +371,7 @@ def main():
 
     print("[OK] Masks sanity check passed")
 
+    _tlog("Building GoG edges...")
     # 5) Build GoG edges
     gog_k = int(cfg["gog_k"])
     split_aware = bool(cfg["split_aware"])
@@ -318,6 +379,12 @@ def main():
     gog_sim_alpha = float(cfg.get("gog_sim_alpha", 0.5))
     gog_sim_prob_topk = cfg.get("gog_sim_prob_topk", 10)
     gog_sim_threshold = float(cfg.get("gog_sim_threshold", 0.0))
+
+    # Optional calibration-aware topology tweaks (supported by src/gog/knn.py)
+    gog_use_js = bool(cfg.get("gog_use_js", False))
+    gog_js_weight = float(cfg.get("gog_js_weight", 0.5))
+    gog_agreement_mode = str(cfg.get("gog_agreement_mode", "off")).strip().lower()  # off|drop|downweight
+    gog_agreement_downweight = float(cfg.get("gog_agreement_downweight", 0.5))
 
     idx_trainval = np.where(train_mask | val_mask)[0]
     idx_test = np.where(test_mask)[0]
@@ -337,6 +404,10 @@ def main():
                 alpha=gog_sim_alpha,
                 prob_topk=gog_sim_prob_topk,
                 sim_threshold=gog_sim_threshold,
+                use_js=gog_use_js,
+                js_weight=gog_js_weight,
+                agreement_mode=gog_agreement_mode,
+                agreement_downweight=gog_agreement_downweight,
             )
         else:
             raise ValueError(f"[ERROR] Unknown gog_graph_mode={gog_graph_mode}. Use 'embedding' or 'hybrid'.")
@@ -374,6 +445,10 @@ def main():
                 alpha=gog_sim_alpha,
                 prob_topk=gog_sim_prob_topk,
                 sim_threshold=gog_sim_threshold,
+                use_js=gog_use_js,
+                js_weight=gog_js_weight,
+                agreement_mode=gog_agreement_mode,
+                agreement_downweight=gog_agreement_downweight,
             )
 
         src_global = idx_trainval[edge_index_cross_local[0]]
@@ -398,6 +473,10 @@ def main():
                 alpha=gog_sim_alpha,
                 prob_topk=gog_sim_prob_topk,
                 sim_threshold=gog_sim_threshold,
+                use_js=gog_use_js,
+                js_weight=gog_js_weight,
+                agreement_mode=gog_agreement_mode,
+                agreement_downweight=gog_agreement_downweight,
             )
         else:
             raise ValueError(f"[ERROR] Unknown gog_graph_mode={gog_graph_mode}. Use 'embedding' or 'hybrid'.")
@@ -421,6 +500,7 @@ def main():
 
     avg_degree = num_edges / num_nodes
     print(f"[INFO] GoG avg degree ≈ {avg_degree:.2f}")
+    _tlog("Built GoG edges")
 
     # ---- Distance-to-(train+val) features (GATS-style factor) ----
     tv_mask_global = (train_mask | val_mask)
@@ -451,6 +531,7 @@ def main():
     sim_mean_tv = sim_sum_tv / np.maximum(sim_cnt_tv, 1.0)
     sim_to_trainval = np.stack([sim_max_tv, sim_mean_tv], axis=1)
 
+    _tlog("Building GoG node features...")
     #6) Build GoG node features 
 
     topk_probs = int(cfg["gog_topk_probs"])
@@ -460,6 +541,16 @@ def main():
     calibrator_gnn_type = str(cfg["calibrator_gnn_type"])
     use_graph_stats = bool(cfg.get("use_graph_stats_features", True))
     gog_topk_logits = int(cfg.get("gog_topk_logits", 2))
+
+    # Calibrator mode:
+    # - "gats" uses the literal GATS attention temperature scaling port (node-wise temperatures from logits).
+    # - otherwise uses the existing GoGTemperatureGNN that consumes engineered node features data.x.
+    calibrator_mode = str(cfg.get("calibrator_type", "")).strip().lower()
+    if calibrator_mode == "":
+        calibrator_mode = calibrator_gnn_type.strip().lower()
+    use_gats = calibrator_mode in {"gats", "attention_ts", "gats_attention"}
+
+    calibrator_gnn_type_for_log = ("gats" if use_gats else calibrator_gnn_type)
 
     if feature_version == 1:
         X = build_gog_node_features(
@@ -502,6 +593,7 @@ def main():
     assert not np.isinf(X).any()
 
     print("[OK] Node feature sanity check passed")
+    _tlog("Built and normalized node features")
 
     # ---- Feature normalization (fit on train+val only) ----
     idx_norm = np.where(train_mask | val_mask)[0]
@@ -534,6 +626,7 @@ def main():
 
     # 7) Build PyG Data object for GoG
 
+    _tlog("Creating PyG Data objects...")
     data = Data(
         x=torch.tensor(X, dtype=torch.float),
         edge_index=torch.tensor(edge_index, dtype=torch.long),
@@ -567,15 +660,19 @@ def main():
     assert data.test_mask.sum().item() == test_mask.sum()
 
     print("[OK] GoG Data sanity check passed")
+    _tlog("Created PyG Data objects")
 
     # TS baseline: fit global T on VAL only 
     with torch.no_grad():
         logits_val = data.logits[data.val_mask]
         labels_val = data.y[data.val_mask]
 
+    _tlog("Fitting global Temperature Scaling (LBFGS) on VAL...")
     T_ts = fit_temperature_scaling(logits_val, labels_val, max_iter=int(cfg["ts_max_iter"]))
     print(f"[TS] Learned temperature T = {T_ts:.6f}")
+    _tlog("Finished TS fit")
 
+    _tlog("Initializing calibrator...")
     # 8) Initialize calibrator GNN 
 
     # Use device selected from config (see above)
@@ -605,17 +702,43 @@ def main():
     else:
         data_for_train = data
 
-    calibrator = GoGTemperatureGNN(
-        in_dim=data.x.shape[1],
-        hidden_dim=int(cfg["calibrator_hidden_dim"]),
-        gnn_type=str(cfg["calibrator_gnn_type"]),
-        dropout=float(cfg["calibrator_dropout"]),
-        T0=float(cfg["calibrator_T0"]),
-    ).to(device)
+    if use_gats:
+        if GoGGATS is None:
+            raise ImportError(
+                "[ERROR] calibrator_type/calibrator_gnn_type is set to 'gats', but src/calibrators/gats_attention_ts.py "
+                "(GoGGATS) was not found or failed to import. Please add the literal GATS port first."
+            )
 
-    # Forward sanity check
-    with torch.no_grad():
-        T = calibrator(data_for_train)
+        calibrator = GoGGATS(
+            num_classes=int(data.logits.shape[1]),
+            heads=int(cfg.get("gats_heads", 8)),
+            bias=float(cfg.get("gats_bias", 1.0)),
+            bfs_depth=int(cfg.get("gats_bfs_depth", 2)),
+        ).to(device)
+
+        # IMPORTANT: Initialize calibrator with the TRAIN GRAPH (split-aware: train+val only)
+        calibrator.set_graph(
+            edge_index=data_for_train.edge_index,
+            train_mask=data_for_train.train_mask,
+            dist_to_train=None,
+        )
+
+        # Forward sanity check (GATS consumes logits)
+        with torch.no_grad():
+            T = calibrator(data_for_train.logits)
+
+    else:
+        calibrator = GoGTemperatureGNN(
+            in_dim=data.x.shape[1],
+            hidden_dim=int(cfg["calibrator_hidden_dim"]),
+            gnn_type=str(cfg["calibrator_gnn_type"]),
+            dropout=float(cfg["calibrator_dropout"]),
+            T0=float(cfg["calibrator_T0"]),
+        ).to(device)
+
+        # Forward sanity check
+        with torch.no_grad():
+            T = calibrator(data_for_train)
 
     print("[OK] Calibrator forward pass")
     print("  T shape:", T.shape)
@@ -626,11 +749,23 @@ def main():
 
     print("[OK] Temperature sanity check passed")
 
-    # 9) Train calibrator on val split only (post-hoc) 
-    lr = float(cfg["calibrator_lr"])
-    weight_decay = float(cfg["calibrator_weight_decay"])
-    max_epochs = int(cfg["calibrator_max_epochs"])
-    patience = int(cfg["calibrator_patience"])
+    # 9) Train calibrator
+    # Repo-faithful GATS protocol (as in GATS `fit_calibration`):
+    #   - Train calibrator on VAL mask
+    #   - Early-stop on TRAIN mask
+    #   - Optimize CE (NLL) only (no extra regularizers)
+    gats_repo_faithful = bool(cfg.get("gats_repo_faithful", True))
+
+    if use_gats and gats_repo_faithful:
+        lr = float(cfg.get("gats_lr", 0.01))
+        weight_decay = float(cfg.get("gats_weight_decay", float(cfg.get("calibrator_weight_decay", 0.0))))
+        max_epochs = int(cfg.get("gats_max_epochs", 2000))
+        patience = int(cfg.get("gats_patience", 100))
+    else:
+        lr = float(cfg["calibrator_lr"])
+        weight_decay = float(cfg["calibrator_weight_decay"])
+        max_epochs = int(cfg["calibrator_max_epochs"])
+        patience = int(cfg["calibrator_patience"])
 
     optimizer = torch.optim.Adam(calibrator.parameters(), lr=lr, weight_decay=weight_decay)
 
@@ -638,36 +773,60 @@ def main():
     best_state = None
     patience_counter = 0
 
-    # ---- Truly post-hoc: use ONLY validation nodes as labeled calibration data ----
-    calib_frac = float(cfg.get("calib_train_frac", 0.8))
-    calib_frac = max(0.1, min(0.9, calib_frac))
+    if use_gats and gats_repo_faithful:
+        # GATS repo-faithful masks:
+        #   train_mask (for optimizer steps) = VAL nodes
+        #   test_mask  (for early stopping) = TRAIN nodes
+        calib_train_mask = data_for_train.val_mask.clone()
+        calib_es_mask = data_for_train.train_mask.clone()
 
-    calib_idx = torch.where(data_for_train.val_mask)[0]
-    if calib_idx.numel() < 2:
-        raise ValueError("[ERROR] Need at least 2 validation nodes for post-hoc calibration split")
+        if calib_train_mask.sum().item() < 1:
+            raise ValueError("[ERROR] GATS repo-faithful requires at least 1 VAL node for calibration training")
+        if calib_es_mask.sum().item() < 1:
+            raise ValueError("[ERROR] GATS repo-faithful requires at least 1 TRAIN node for early stopping")
 
-    g = torch.Generator(device=device)
-    g.manual_seed(seed)
-    perm = calib_idx[torch.randperm(calib_idx.numel(), generator=g)]
+        print(
+            f"[INFO] GATS repo-faithful calibration masks: "
+            f"train_on_val={calib_train_mask.sum().item()} | early_stop_on_train={calib_es_mask.sum().item()}"
+        )
+    else:
+        # Default: your post-hoc protocol (val split into calib-train / calib-es)
+        calib_frac = float(cfg.get("calib_train_frac", 0.8))
+        calib_frac = max(0.1, min(0.9, calib_frac))
 
-    n_calib_train = int(round(calib_frac * float(calib_idx.numel())))
-    n_calib_train = max(1, min(n_calib_train, calib_idx.numel() - 1))
+        calib_idx = torch.where(data_for_train.val_mask)[0]
+        if calib_idx.numel() < 2:
+            raise ValueError("[ERROR] Need at least 2 validation nodes for post-hoc calibration split")
 
-    calib_train_idx = perm[:n_calib_train]
-    calib_es_idx = perm[n_calib_train:]
+        g = torch.Generator(device=device)
+        g.manual_seed(seed)
+        perm = calib_idx[torch.randperm(calib_idx.numel(), generator=g)]
 
-    calib_train_mask = torch.zeros_like(data_for_train.val_mask)
-    calib_es_mask = torch.zeros_like(data_for_train.val_mask)
-    calib_train_mask[calib_train_idx] = True
-    calib_es_mask[calib_es_idx] = True
+        n_calib_train = int(round(calib_frac * float(calib_idx.numel())))
+        n_calib_train = max(1, min(n_calib_train, calib_idx.numel() - 1))
 
-    print(f"[INFO] Post-hoc calibration split: calib_train={calib_train_mask.sum().item()} | calib_es={calib_es_mask.sum().item()}")
+        calib_train_idx = perm[:n_calib_train]
+        calib_es_idx = perm[n_calib_train:]
 
+        calib_train_mask = torch.zeros_like(data_for_train.val_mask)
+        calib_es_mask = torch.zeros_like(data_for_train.val_mask)
+        calib_train_mask[calib_train_idx] = True
+        calib_es_mask[calib_es_idx] = True
+
+        print(
+            f"[INFO] Post-hoc calibration split: "
+            f"calib_train={calib_train_mask.sum().item()} | calib_es={calib_es_mask.sum().item()}"
+        )
+
+    _tlog(f"Starting calibrator training loop (max_epochs={max_epochs}, patience={patience})")
     for epoch in range(1, max_epochs + 1):
         calibrator.train()
         optimizer.zero_grad()
 
-        T = calibrator(data_for_train)  # (N,)
+        if use_gats:
+            T = calibrator(data_for_train.logits)  # (N,)
+        else:
+            T = calibrator(data_for_train)  # (N,)
         scaled_logits = data_for_train.logits / T.unsqueeze(1)  # (N, C)
 
         # ---- TRAIN loss ----
@@ -676,25 +835,27 @@ def main():
             data_for_train.y[calib_train_mask]
         )
 
-        # ---- Laplacian smoothness on log(T) ----
-        logT = torch.log(T + 1e-12)
-        src, dst = data_for_train.edge_index
-        w = (
-            data_for_train.edge_weight
-            if hasattr(data_for_train, "edge_weight") and data_for_train.edge_weight is not None
-            else torch.ones_like(src, dtype=logT.dtype)
-        )
-        smooth_loss = torch.mean(w * (logT[src] - logT[dst]) ** 2)
+        if use_gats and gats_repo_faithful:
+            # Repo-faithful GATS optimizes CE only
+            loss = ce_loss
+        else:
+            # Optional extras for non-repo-faithful modes
+            # ---- Laplacian smoothness on log(T) ----
+            logT = torch.log(T + 1e-12)
+            src, dst = data_for_train.edge_index
+            w = (
+                data_for_train.edge_weight
+                if hasattr(data_for_train, "edge_weight") and data_for_train.edge_weight is not None
+                else torch.ones_like(src, dtype=logT.dtype)
+            )
+            smooth_loss = torch.mean(w * (logT[src] - logT[dst]) ** 2)
 
-        # ---- TS anchoring (log-T prior towards global TS) ----
-        lambda_ts = float(cfg["lambda_ts"])
+            # ---- TS anchoring (log-T prior towards global TS) ----
+            lambda_ts = float(cfg["lambda_ts"])
+            logT_ts = torch.log(torch.tensor(T_ts, device=logT.device))
+            ts_anchor_loss = torch.mean((logT - logT_ts) ** 2)
 
-        logT = torch.log(T + 1e-12)
-        logT_ts = torch.log(torch.tensor(T_ts, device=logT.device))
-
-        ts_anchor_loss = torch.mean((logT - logT_ts) ** 2)
-
-        loss = ce_loss + lambda_T * smooth_loss + lambda_ts * ts_anchor_loss
+            loss = ce_loss + lambda_T * smooth_loss + lambda_ts * ts_anchor_loss
         loss.backward()
         optimizer.step()
 
@@ -753,7 +914,17 @@ def main():
     # 10) Evaluate on test 
     calibrator.eval()
     with torch.no_grad():
-        T = calibrator(data)  # (N,)
+        if use_gats:
+            # IMPORTANT: Switch calibrator to the FULL GRAPH for inference (train/val/test)
+            calibrator.set_graph(
+                edge_index=data.edge_index,
+                train_mask=data.train_mask,
+                dist_to_train=None,
+            )
+            T = calibrator(data.logits)  # (N,)
+        else:
+            T = calibrator(data)  # (N,)
+
         scaled_logits = data.logits / T.unsqueeze(1)
         probs_cal = probs_from_logits_torch(scaled_logits)
         probs_uncal = probs_from_logits_torch(data.logits)
@@ -854,7 +1025,7 @@ def main():
         split_aware=split_aware,
         lambda_T=lambda_T,
         neighbor_use_edge_weight=neighbor_use_edge_weight,
-        calibrator_gnn_type=calibrator_gnn_type,
+        calibrator_gnn_type=calibrator_gnn_type_for_log,
     )
 
     log_gog_results(
@@ -871,7 +1042,7 @@ def main():
         split_aware=split_aware,
         lambda_T=lambda_T,
         neighbor_use_edge_weight=neighbor_use_edge_weight,
-        calibrator_gnn_type=calibrator_gnn_type,
+        calibrator_gnn_type=calibrator_gnn_type_for_log,
     )
 
     log_gog_results(
@@ -888,7 +1059,7 @@ def main():
         split_aware=split_aware,
         lambda_T=lambda_T,
         neighbor_use_edge_weight=neighbor_use_edge_weight,
-        calibrator_gnn_type=calibrator_gnn_type,
+        calibrator_gnn_type=calibrator_gnn_type_for_log,
     )
 
     print(f"[OK] Results logged to monitoring/{gnn_type.upper()}/{dataset_name.upper()}/gog_calibration_logs.csv")

@@ -2,8 +2,6 @@ import os
 import numpy as np
 
 
-import os
-
 def get_experiment_dir(root_dir, experiment_id, dataset_name=None, model_name=None):
     """
     New layout:
@@ -51,3 +49,40 @@ def load_experiment_outputs(npz_path: str) -> tuple[dict, dict, dict]:
     val = data["val"].item()
     test = data["test"].item()
     return train, val, test
+
+
+def merge_splits(train: dict, val: dict, test: dict):
+    """
+    Merge train/val/test split dicts into global arrays and boolean masks.
+
+    Returns:
+      merged: dict with concatenated arrays for:
+        embeddings, logits, probs, labels, graph_ids, graph_stats
+      train_mask, val_mask, test_mask: boolean arrays of length N
+    """
+    def cat(key: str):
+        return np.concatenate([train[key], val[key], test[key]], axis=0)
+
+    merged = {
+        "embeddings": cat("embeddings"),
+        "logits": cat("logits"),
+        "probs": cat("probs"),
+        "labels": cat("labels"),
+        "graph_ids": cat("graph_ids"),
+        "graph_stats": cat("graph_stats"),
+    }
+
+    n_train = len(train["labels"])
+    n_val = len(val["labels"])
+    n_test = len(test["labels"])
+    N = n_train + n_val + n_test
+
+    train_mask = np.zeros(N, dtype=bool)
+    val_mask = np.zeros(N, dtype=bool)
+    test_mask = np.zeros(N, dtype=bool)
+
+    train_mask[:n_train] = True
+    val_mask[n_train:n_train + n_val] = True
+    test_mask[n_train + n_val:] = True
+
+    return merged, train_mask, val_mask, test_mask

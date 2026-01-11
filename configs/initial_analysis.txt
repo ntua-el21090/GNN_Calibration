@@ -1,7 +1,0 @@
-{
-  "experiment_id": "exp_060126_1819",
-  "root_dir": "/Users/Aggeliki/Documents/GitHub/GNN_Calibration",
-  "n_bins": 10,
-  "dataset_name": "PROTEINS",
-  "gnn_type": "graphsage"
-}

@@ -1,153 +1,15 @@
-# src/gog/knn.py
 from __future__ import annotations
 
 import numpy as np
 
-
-def normalize_rows(x: np.ndarray, eps: float = 1e-12) -> np.ndarray:
-    """Row-normalize to unit L2 norm (safe for zero rows)."""
-    norm = np.linalg.norm(x, axis=1, keepdims=True)
-    return x / (norm + eps)
-
-
-def _sorted_topk_probs(probs: np.ndarray, topk: int | None) -> np.ndarray:
-    """
-    Class-identity-invariant probability shape features.
-    If topk is None or <=0, returns full sorted probs (descending).
-    Else returns topk sorted probs (descending).
-    """
-    if topk is None or topk <= 0 or topk >= probs.shape[1]:
-        return np.sort(probs, axis=1)[:, ::-1]
-
-    idx = np.argpartition(-probs, kth=topk - 1, axis=1)[:, :topk]
-    top = np.take_along_axis(probs, idx, axis=1)
-    top.sort(axis=1)
-    return top[:, ::-1]
-
-
-def _cosine_sim(a: np.ndarray, b: np.ndarray, eps: float = 1e-12) -> np.ndarray:
-    """Cosine similarity matrix (NaNs avoided)."""
-    a_n = normalize_rows(a, eps=eps)
-    b_n = normalize_rows(b, eps=eps)
-    return a_n @ b_n.T
-
-
-def _js_divergence_to_all(p: np.ndarray, Q: np.ndarray, eps: float = 1e-12) -> np.ndarray:
-    """
-    JS divergence between one distribution p: (C,) and Q: (N, C).
-    Returns: (N,)
-    """
-    p = np.clip(p, eps, 1.0)
-    Q = np.clip(Q, eps, 1.0)
-    M = 0.5 * (Q + p[None, :])
-
-    kl_pM = np.sum(p[None, :] * (np.log(p[None, :]) - np.log(M)), axis=1)
-    kl_QM = np.sum(Q * (np.log(Q) - np.log(M)), axis=1)
-    return 0.5 * (kl_pM + kl_QM)
-
-
-def _js_sim_matrix_symmetric(probs: np.ndarray, eps: float = 1e-12) -> np.ndarray:
-    """
-    Build JS-similarity matrix for probs: (N, C)
-    sim_js[i,j] = 1 - JS(p_i, p_j)/ln2  in [0,1]
-    """
-    N = int(probs.shape[0])
-    ln2 = float(np.log(2.0))
-    sim_js = np.zeros((N, N), dtype=np.float32)
-    for i in range(N):
-        js = _js_divergence_to_all(probs[i], probs, eps=eps)  # (N,)
-        sim_js[i] = np.clip(1.0 - (js / ln2), 0.0, 1.0).astype(np.float32)
-    return sim_js
-
-
-def _js_sim_matrix_cross(ref_probs: np.ndarray, query_probs: np.ndarray, eps: float = 1e-12) -> np.ndarray:
-    """
-    Build JS-similarity matrix for ref_probs: (Nr, C) vs query_probs: (Nq, C)
-    Returns (Nr, Nq): sim_js[i,q] = 1 - JS(ref_i, query_q)/ln2
-    """
-    Nr = int(ref_probs.shape[0])
-    Nq = int(query_probs.shape[0])
-    ln2 = float(np.log(2.0))
-    sim_js = np.zeros((Nr, Nq), dtype=np.float32)
-    for q in range(Nq):
-        js = _js_divergence_to_all(query_probs[q], ref_probs, eps=eps)  # (Nr,)
-        sim_js[:, q] = np.clip(1.0 - (js / ln2), 0.0, 1.0).astype(np.float32)
-    return sim_js
-
-
-def _apply_agreement_gating(
-    sim: np.ndarray,
-    preds_a: np.ndarray,
-    preds_b: np.ndarray,
-    agreement_mode: str,
-    downweight: float,
-) -> np.ndarray:
-    """
-    sim: (Na, Nb)
-    preds_a: (Na,)
-    preds_b: (Nb,)
-    """
-    mode = str(agreement_mode).lower().strip()
-    if mode in ("off", "none", ""):
-        return sim
-
-    agree = (preds_a[:, None] == preds_b[None, :])
-
-    if mode in ("drop", "hard"):
-        out = sim.copy()
-        out[~agree] = -np.inf
-        return out
-
-    if mode in ("downweight", "soft"):
-        f = float(downweight)
-        f = max(0.0, min(1.0, f))
-        return np.where(agree, sim, sim * f)
-
-    raise ValueError(f"[ERROR] Unknown agreement_mode={agreement_mode}. Use 'off'|'drop'|'downweight'.")
-
-
-def knn_cosine_graph(embeddings: np.ndarray, k: int):
-    """
-    kNN graph using cosine similarity on embeddings.
-
-    Returns:
-        edge_index: (2, E)
-        edge_weight: (E,)
-
-    Must-fix:
-      - use kth=k-1 in argpartition (NOT kth=k).
-    """
-    N = int(embeddings.shape[0])
-    if N <= 1:
-        raise ValueError("[ERROR] Need at least 2 nodes to build a kNN graph")
-    if k <= 0:
-        raise ValueError("k must be > 0")
-
-    k_eff = min(int(k), N - 1)
-
-    sim = _cosine_sim(embeddings, embeddings)
-    sim = np.maximum(sim, 0.0)
-    np.fill_diagonal(sim, -np.inf)
-
-    src, dst, w = [], [], []
-    for i in range(N):
-        nn_idx = np.argpartition(-sim[i], kth=k_eff - 1)[:k_eff]  # <-- FIX
-        nn_s = sim[i, nn_idx]
-        order = np.argsort(-nn_s)
-        nn_idx = nn_idx[order]
-
-        for j in nn_idx:
-            s = float(sim[i, j])
-            if not np.isfinite(s):
-                continue
-            src.append(i)
-            dst.append(int(j))
-            w.append(np.clip(s, 0.0, 1.0))
-
-    edge_index = np.stack([np.array(src, dtype=np.int64), np.array(dst, dtype=np.int64)], axis=0)
-    edge_weight = np.array(w, dtype=np.float32)
-    return edge_index, edge_weight
-
+from src.gog.utils import (
+    normalize_rows,
+    cosine_sim,
+    sorted_topk_probs,
+    js_sim_matrix_symmetric,
+    js_sim_matrix_cross,
+    apply_agreement_gating,
+)
 
 def knn_hybrid_cosine_graph(
     embeddings: np.ndarray,
@@ -169,15 +31,14 @@ def knn_hybrid_cosine_graph(
         sim = alpha * cos(embeddings) + (1-alpha) * cos(sorted_probs)
 
     Optional JS term:
-        sim = alpha * cos(emb) + (1-alpha) * [(1-js_weight)*cos(sorted_probs) + js_weight*JS_sim]
-    where:
+        sim_prob = (1-js_weight)*cos(sorted_probs) + js_weight*JS_sim
         JS_sim = 1 - JS(p_i,p_j)/ln2  in [0,1]
 
-    Optional agreement gating:
-      - 'drop': remove edges where argmax differs (but keep fallback to avoid isolates)
-      - 'downweight': multiply similarity by agreement_downweight when argmax differs
+    Agreement gating:
+      - 'drop'      : remove disagreements (set to -inf for selection)
+      - 'downweight': multiply disagreements by agreement_downweight
 
-    sim_threshold drops weak edges; if it drops all neighbors, keep the best finite.
+    sim_threshold drops weak edges; if it drops all neighbors, keep best finite.
     """
     N = int(embeddings.shape[0])
     if N <= 1:
@@ -187,20 +48,17 @@ def knn_hybrid_cosine_graph(
 
     alpha = float(alpha)
     alpha = max(0.0, min(1.0, alpha))
-
     k_eff = min(int(k), N - 1)
 
-    # embedding similarity
-    sim_e = np.maximum(_cosine_sim(embeddings, embeddings), 0.0)
+    sim_e = np.maximum(cosine_sim(embeddings, embeddings), 0.0)
 
-    # prob-shape similarity (class-identity-invariant)
-    p_feat = _sorted_topk_probs(probs, prob_topk)
-    sim_p = np.maximum(_cosine_sim(p_feat, p_feat), 0.0)
+    p_feat = sorted_topk_probs(probs, prob_topk)
+    sim_p = np.maximum(cosine_sim(p_feat, p_feat), 0.0)
 
     if use_js:
         js_w = float(js_weight)
         js_w = max(0.0, min(1.0, js_w))
-        sim_js = _js_sim_matrix_symmetric(probs)
+        sim_js = js_sim_matrix_symmetric(probs)
         sim_prob = (1.0 - js_w) * sim_p + js_w * sim_js
     else:
         sim_prob = sim_p
@@ -208,9 +66,8 @@ def knn_hybrid_cosine_graph(
     sim_base = alpha * sim_e + (1.0 - alpha) * sim_prob
     sim_base = np.clip(sim_base, 0.0, 1.0)
 
-    # agreement gating
     preds = probs.argmax(axis=1).astype(np.int64)
-    sim = _apply_agreement_gating(
+    sim = apply_agreement_gating(
         sim=sim_base,
         preds_a=preds,
         preds_b=preds,
@@ -224,8 +81,8 @@ def knn_hybrid_cosine_graph(
     thr = float(sim_threshold)
 
     for i in range(N):
-        # If gating dropped everything, fallback to ungated base similarities for this row.
         row = sim[i]
+        # If gating dropped everything, fallback to ungated similarity
         if not np.any(np.isfinite(row)):
             row = sim_base[i].copy()
             row[i] = -np.inf
@@ -280,13 +137,9 @@ def knn_cross_hybrid_edges(
 
     Optional JS term:
       sim_prob = (1-js_weight)*cos(sorted_probs) + js_weight*JS_sim
-      where JS_sim = 1 - JS(ref_prob, query_prob)/ln2
+      JS_sim = 1 - JS(ref_prob, query_prob)/ln2
 
     Agreement gating uses argmax(ref_probs) vs argmax(query_probs).
-
-    Returns:
-      edge_index_local: (2, E) with src in [0, Nr), dst in [0, Nq)
-      edge_weight: (E,) clipped to [0,1]
     """
     if k <= 0:
         raise ValueError("k must be > 0")
@@ -298,19 +151,18 @@ def knn_cross_hybrid_edges(
 
     alpha = float(alpha)
     alpha = max(0.0, min(1.0, alpha))
-
     k_eff = min(int(k), Nr)
 
-    sim_e = np.maximum(_cosine_sim(ref_embeddings, query_embeddings), 0.0)
+    sim_e = np.maximum(cosine_sim(ref_embeddings, query_embeddings), 0.0)
 
-    ref_p = _sorted_topk_probs(ref_probs, prob_topk)
-    qry_p = _sorted_topk_probs(query_probs, prob_topk)
-    sim_p = np.maximum(_cosine_sim(ref_p, qry_p), 0.0)
+    ref_p = sorted_topk_probs(ref_probs, prob_topk)
+    qry_p = sorted_topk_probs(query_probs, prob_topk)
+    sim_p = np.maximum(cosine_sim(ref_p, qry_p), 0.0)
 
     if use_js:
         js_w = float(js_weight)
         js_w = max(0.0, min(1.0, js_w))
-        sim_js = _js_sim_matrix_cross(ref_probs, query_probs)
+        sim_js = js_sim_matrix_cross(ref_probs, query_probs)
         sim_prob = (1.0 - js_w) * sim_p + js_w * sim_js
     else:
         sim_prob = sim_p
@@ -320,7 +172,7 @@ def knn_cross_hybrid_edges(
 
     ref_pred = ref_probs.argmax(axis=1).astype(np.int64)
     qry_pred = query_probs.argmax(axis=1).astype(np.int64)
-    sims = _apply_agreement_gating(
+    sims = apply_agreement_gating(
         sim=sims_base,
         preds_a=ref_pred,
         preds_b=qry_pred,
@@ -345,7 +197,6 @@ def knn_cross_hybrid_edges(
 
         # fallback if everything dropped for this query
         if not np.any(np.isfinite(sims_q)):
-            # recompute from base sims
             sims_col = sims_base[:, q]
             idx_q = np.argpartition(-sims_col, kth=k_eff - 1)[:k_eff]
             sims_q = sims_col[idx_q]

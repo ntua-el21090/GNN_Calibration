@@ -1,5 +1,0 @@
-{
-    "experiment_id": "exp_241225_1400",
-    "root_dir": "/Users/Aggeliki/Documents/GitHub/GNN_Calibration",
-    "n_bins": 10
-}

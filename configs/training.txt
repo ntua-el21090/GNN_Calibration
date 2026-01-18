@@ -1,6 +1,6 @@
 {
-    "dataset_name": "PROTEINS",
-    "model_name": "gin",
+    "dataset_name": "ENZYMES",
+    "model_name": "gat",
     "hidden_channels": 64,
     "num_layers": 3,
     "dropout": 0.5,

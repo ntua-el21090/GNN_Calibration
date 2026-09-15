@@ -17,7 +17,7 @@ except Exception:
     PygGraphPropPredDataset = None  # type: ignore
     Evaluator = None  # type: ignore
 # Supported datasets (to catch typos early)
-ALLOWED_DATASETS = {"MUTAG", "PROTEINS", "NCI1", "ENZYMES", "ogbg-molhiv", "ogbg-ppa"}
+ALLOWED_DATASETS = {"MUTAG", "PROTEINS", "NCI1", "ENZYMES", "DD", "IMDB-BINARY", "ogbg-molhiv", "ogbg-ppa"}
 
 # For OGB datasets, these values are standard.
 # You may override via config keys: ogb_root, ogb_split
@@ -662,8 +662,19 @@ def main(config):
     }
 
     file_exists = os.path.isfile(log_path)
+    if file_exists:
+        with open(log_path, "r", newline="") as csvfile:
+            existing_fieldnames = next(csv.reader(csvfile))
+    else:
+        existing_fieldnames = list(log_row.keys())
+
     with open(log_path, "a", newline="") as csvfile:
-        writer = csv.DictWriter(csvfile, fieldnames=list(log_row.keys()))
+        writer = csv.DictWriter(
+            csvfile,
+            fieldnames=existing_fieldnames,
+            extrasaction="ignore",
+            restval="",
+        )
         if not file_exists:
             writer.writeheader()
         writer.writerow(log_row)

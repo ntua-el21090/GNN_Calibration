@@ -1,6 +1,6 @@
 {
-    "dataset_name": "ENZYMES",
-    "model_name": "gat",
+    "dataset_name": "NCI1",
+    "model_name": "graphsage",
     "hidden_channels": 64,
     "num_layers": 3,
     "dropout": 0.5,

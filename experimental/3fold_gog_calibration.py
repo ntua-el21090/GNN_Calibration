@@ -254,8 +254,12 @@ def main():
     _tlog("Importing project modules...")
 
     # Calibrators
-    _tlog("Import: GoGTemperatureGNN")
-    from src.calibrators.gog_temperature_gnn import GoGTemperatureGNN  # noqa: F811
+    _tlog("Import: GoGTemperatureGNN (optional)")
+    try:
+        from src.calibrators.gog_temperature_gnn import GoGTemperatureGNN  # noqa: F811
+    except Exception as e:
+        GoGTemperatureGNN = None  # noqa: F811
+        _tlog(f"GoGTemperatureGNN import failed: {type(e).__name__}: {e}")
 
     _tlog("Import: GoGGATS (optional)")
     try:
@@ -267,19 +271,25 @@ def main():
     # GoG utilities
     _tlog("Import: knn")
     from src.gog.knn import (  # noqa: F811
-        knn_cosine_graph,
         knn_hybrid_cosine_graph,
         knn_cross_hybrid_edges,
         make_undirected,
         mutual_knn,
     )
+    try:
+        from src.gog.knn import knn_cosine_graph  # noqa: F811
+    except ImportError:
+        knn_cosine_graph = None  # noqa: F811
 
     _tlog("Import: features")
     from src.gog.features import (  # noqa: F811
-        build_gog_node_features,
-        build_gog_node_features_v2,
         build_gog_node_features_gats,
     )
+    try:
+        from src.gog.features import build_gog_node_features, build_gog_node_features_v2  # noqa: F811
+    except ImportError:
+        build_gog_node_features = None  # noqa: F811
+        build_gog_node_features_v2 = None  # noqa: F811
 
     _tlog("Import: experiment_io")
     from src.io.experiment_io import (  # noqa: F811
@@ -289,7 +299,7 @@ def main():
     )
 
     _tlog("Import: plotting utils")
-    from scripts.initial_analysis import reliability_diagram, moving_average_calibration  # noqa: F811
+    from src.evaluation.plots import reliability_diagram, moving_average_calibration  # noqa: F811
 
     _tlog("Finished importing project modules")
     if not os.path.isfile(CONFIG_PATH):

@@ -1,11 +1,6 @@
 {
-  "experiment_id": "exp_2",
   "root_dir": "/Users/Aggeliki/Documents/GitHub/GNN_Calibration",
-  "dataset_name": "PROTEINS",
-  "model_name": "graphsage",
-  "seed": 40,
   "device": "cpu",
-  "gog_k": 10,
   "gog_graph_mode": "hybrid",
   "gog_sim_alpha": 0.3,
   "gog_sim_prob_topk": 10,
@@ -46,5 +41,10 @@
   "use_js": true,
   "agreement_mode": "downweight",
   "js_weight": 0.5,
-  "agreement_downweight": 0.5
+  "agreement_downweight": 0.5,
+  "experiment_id": "exp_42",
+  "dataset_name": "NCI1",
+  "model_name": "graphsage",
+  "seed": 42,
+  "gog_k": 15
 }

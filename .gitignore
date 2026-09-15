@@ -1,7 +1,10 @@
-data/
+/data/
 training_outputs/
 original_training_outputs/
 venv/
+.DS_Store
+calib_seed_sweep_logs/
+backbone_sweep_logs/
 
 
 

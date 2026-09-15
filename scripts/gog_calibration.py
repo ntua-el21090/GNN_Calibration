@@ -35,13 +35,6 @@ import csv
 
 from datetime import datetime
 
-# ============================================================
-# Reproducibility
-# ------------------------------------------------------------
-# Calibration evaluation is sensitive: small randomness can
-# change ECE/NLL noticeably. We therefore use deterministic
-# settings wherever possible.
-# ============================================================
 
 def set_global_seed(seed: int, deterministic: bool = True) -> None:
     """Best-effort reproducibility across numpy/torch."""
@@ -61,13 +54,6 @@ def set_global_seed(seed: int, deterministic: bool = True) -> None:
             # Older torch versions may not support this.
             pass
 
-
-# ============================================================
-# Path setup
-# ------------------------------------------------------------
-# Ensures `from src....` imports work even when running this
-# file directly via `python scripts/gog_calibration.py`.
-# ============================================================
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
